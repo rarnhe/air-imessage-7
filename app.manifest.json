@@ -1,0 +1,16 @@
+{
+  "name": "AirImessage7",
+  "displayName": "Air iMessage",
+  "version": "1.0.0",
+  "description": "Headless iOS 7 iMessage integration, rich text rendering and local configuration conversations",
+  "bundleId": "com.local.airimessage7",
+  "daemonName": "airimessage7d",
+  "daemonLabel": "com.airimessage7.daemon",
+  "tweakName": "AirImessage7",
+  "notifyPrefix": "com.local.airimessage7",
+  "runtimeDir": "/var/mobile/Library/AirImessage7",
+  "minIosVersion": "7.0",
+  "sdkVersion": "11.4",
+  "archs": "arm64",
+  "defaultTitle": "AirImessage7"
+}

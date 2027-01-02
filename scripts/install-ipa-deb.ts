@@ -1,15 +1,16 @@
+import { pathToFileURL } from 'node:url';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import process from 'node:process';
 
-const IPA_FILENAME = 'IMBridge.ipa';
-const DEB_FILENAME = 'com.local.imbridge_1.0.0_iphoneos-arm.deb';
+const IPA_FILENAME = 'AirImessage7.ipa';
+const DEB_FILENAME = 'com.local.airimessage7_1.0.0_iphoneos-arm.deb';
 const LIBIMOBILEDEVICE_DIRNAME = 'libimobiledevice.1.2.1-r1122-win-x64';
 const LEGACY_IPA_BUNDLE_ID = 'com.local.imagentbridge';
-const DEB_PACKAGE_ID = 'com.local.imbridge';
-const DAEMON_LABEL = 'com.local.imbridged';
+export const DEB_PACKAGE_ID = 'com.local.airimessage7';
+const DAEMON_LABEL = 'com.airimessage7.daemon';
 const IPROXY_PORT = '49227';
 
 type InstallMode = 'both' | 'ipa' | 'deb';
@@ -69,7 +70,7 @@ function commandOnPath(exeName: string): boolean {
   return res.status === 0;
 }
 
-function resolveLibimobiledeviceTool(toolName: string, scriptDir: string, artifactDir: string): string {
+export function resolveLibimobiledeviceTool(toolName: string, scriptDir: string, artifactDir: string): string {
   const exeName = process.platform === 'win32' ? `${toolName}.exe` : toolName;
   const candidates: string[] = [path.join(scriptDir, LIBIMOBILEDEVICE_DIRNAME)];
 
@@ -96,7 +97,7 @@ function resolveLibimobiledeviceTool(toolName: string, scriptDir: string, artifa
   );
 }
 
-function detectSingleDevice(ideviceIdBin: string): string {
+export function detectSingleDevice(ideviceIdBin: string): string {
   const output = execFileSync(ideviceIdBin, ['-l'], { encoding: 'utf8' });
   const ids = output
     .split(/\r?\n/)
@@ -193,6 +194,17 @@ function waitForPort(host: string, port: number, iproxyExitPromise: Promise<numb
 }
 
 async function installDeb(iproxyBin: string, id: string, debPath: string): Promise<void> {
+  const remote =
+    'export PATH="/usr/sbin:/usr/bin:/sbin:/bin:$PATH"; set -e; umask 077; pkg=$(mktemp /tmp/airimessage7.XXXXXX); trap \'rm -f "$pkg"\' EXIT; cat > "$pkg"; dpkg -i "$pkg"; dpkg-query -W -f=\'${Status}\\n\' ' +
+    DEB_PACKAGE_ID +
+    ' | grep -Fx "install ok installed"; launchctl list | grep -F ' +
+    DAEMON_LABEL;
+
+  console.log(`==> Streaming DEB over SSH and verifying ${DAEMON_LABEL}...`);
+  await runDebCommand(iproxyBin, id, remote, debPath);
+}
+
+export async function runDebCommand(iproxyBin: string, id: string, remote: string, debPath?: string): Promise<void> {
   const sshBin = process.platform === 'win32' ? 'ssh.exe' : 'ssh';
   if (!commandOnPath(sshBin)) {
     throw new Error(`Required OpenSSH client "${sshBin}" was not found on PATH.`);
@@ -208,14 +220,7 @@ async function installDeb(iproxyBin: string, id: string, debPath: string): Promi
   try {
     await waitForPort('127.0.0.1', Number.parseInt(IPROXY_PORT, 10), iproxyExitPromise);
 
-    const remote =
-      'export PATH="/usr/sbin:/usr/bin:/sbin:/bin:$PATH"; set -e; umask 077; pkg=$(mktemp /tmp/imbridge.XXXXXX); trap \'rm -f "$pkg"\' EXIT; cat > "$pkg"; dpkg -i "$pkg"; dpkg-query -W -f=\'${Status}\\n\' ' +
-      DEB_PACKAGE_ID +
-      ' | grep -Fx "install ok installed"; launchctl list | grep -F ' +
-      DAEMON_LABEL;
-
-    console.log(`==> Streaming DEB over SSH (${sshBin}) and verifying ${DAEMON_LABEL}...`);
-    const fd = fs.openSync(debPath, 'r');
+    const fd = debPath ? fs.openSync(debPath, 'r') : undefined;
     try {
       const sshRes = spawnSync(
         sshBin,
@@ -233,17 +238,17 @@ async function installDeb(iproxyBin: string, id: string, debPath: string): Promi
           remote
         ],
         {
-          stdio: [fd, 'inherit', 'inherit']
+          stdio: [fd ?? 'ignore', 'inherit', 'inherit']
         }
       );
       if (sshRes.error) {
         throw new Error(`Failed to launch ${sshBin}: ${sshRes.error.message}`);
       }
       if (sshRes.status !== 0) {
-        throw new Error(`SSH dpkg install failed with exit code ${sshRes.status ?? 1}`);
+        throw new Error(`SSH package command failed with exit code ${sshRes.status ?? 1}`);
       }
     } finally {
-      fs.closeSync(fd);
+      if (fd !== undefined) fs.closeSync(fd);
     }
   } finally {
     if (!iproxy.killed) {
@@ -276,7 +281,7 @@ async function main(): Promise<void> {
   console.log('[PASS] Installation and launchd verification completed.');
 }
 
-main().catch((err: unknown) => {
+if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) main().catch((err: unknown) => {
   console.error(err instanceof Error ? err.message : err);
   process.exitCode = 1;
 });

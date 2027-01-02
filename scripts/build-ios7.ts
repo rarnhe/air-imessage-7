@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { manifest, syncManifest } from './manifest.ts';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -44,8 +45,8 @@ const THEOS_ASSETS: DownloadAsset[] = [
   },
   {
     key: 'NEEDS_SDK',
-    fileName: 'iPhoneOS11.4.sdk.tar.xz',
-    url: 'https://github.com/theos/sdks/releases/download/master-146e41f/iPhoneOS11.4.sdk.tar.xz'
+    fileName: 'iPhoneOS' + manifest.sdkVersion + '.sdk.tar.xz',
+    url: 'https://github.com/theos/sdks/releases/download/master-146e41f/iPhoneOS' + manifest.sdkVersion + '.sdk.tar.xz'
   },
   {
     key: 'NEEDS_TOOLCHAIN',
@@ -151,7 +152,7 @@ async function prestageMissingTheosArchives(projectRoot: string): Promise<void> 
     'ARCH=$(uname -m)',
     'echo "ARCH=$ARCH"',
     '[ -f "$THEOS_DIR/makefiles/common.mk" ] && [ -n "$(ls -A "$THEOS_DIR/vendor/include" 2>/dev/null || true)" ] && [ -n "$(ls -A "$THEOS_DIR/vendor/lib" 2>/dev/null || true)" ] || echo "NEEDS_THEOS=1"',
-    '[ -d "$THEOS_DIR/sdks/iPhoneOS11.4.sdk/System/Library/Frameworks/Foundation.framework" ] || echo "NEEDS_SDK=1"',
+    '[ -d "$THEOS_DIR/sdks/iPhoneOS' + manifest.sdkVersion + '.sdk/System/Library/Frameworks/Foundation.framework" ] || echo "NEEDS_SDK=1"',
     'if [ "$(uname -s)" = "Linux" ]; then',
     '  [ -x "$THEOS_DIR/toolchain/linux/iphone/bin/arm64-apple-darwin14-ld" ] || [ -x "$THEOS_DIR/toolchain/linux/iphone/bin/ld" ] || echo "NEEDS_TOOLCHAIN=1"',
     'fi',
@@ -207,6 +208,7 @@ async function prestageMissingTheosArchives(projectRoot: string): Promise<void> 
 }
 
 async function main(): Promise<void> {
+  syncManifest();
   // 1. Pre-download any missing Theos / SDK / Clang toolchain / ldid archives on host side
   //    (avoids WSL2 NAT mode localhost proxy failures on Windows 11)
   await prestageMissingTheosArchives(ROOT);

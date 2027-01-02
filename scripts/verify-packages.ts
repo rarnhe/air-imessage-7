@@ -1,5 +1,6 @@
+import { manifest as m, ipa, deb, syncManifest } from './manifest.ts';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -8,17 +9,19 @@ import zlib from 'node:zlib';
 
 const REPO_ROOT = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
 const DIST_DIR = path.join(REPO_ROOT, 'dist');
-const IPA_PATH = path.join(DIST_DIR, 'IMBridge.ipa');
-const DEB_PATH = path.join(DIST_DIR, 'com.local.imbridge_1.0.0_iphoneos-arm.deb');
+const IPA_PATH = path.join(DIST_DIR, ipa);
+const DEB_PATH = path.join(DIST_DIR, deb);
 const INSTALL_SCRIPT_PATH = path.join(DIST_DIR, 'install-ipa-deb.ts');
 
 const MH_MAGIC_64 = 0xfeedfacf;
 const CPU_TYPE_ARM64 = 0x0100000c;
 const MH_EXECUTE = 0x2;
 const MH_DYLIB = 0x6;
-const MH_BUNDLE = 0x8;
 const LC_VERSION_MIN_IPHONEOS = 0x25;
 const LC_BUILD_VERSION = 0x32;
+const LC_LOAD_DYLIB = 0x0c;
+const LC_LOAD_WEAK_DYLIB = 0x80000018;
+const LC_REEXPORT_DYLIB = 0x8000001f;
 
 const EXPECTED_ICONS: Record<string, [number, number]> = {
   'Icon-76@2x.png': [152, 152],
@@ -285,7 +288,29 @@ function parsePngDimensions(data: Buffer): [number, number] {
   return [width, height];
 }
 
-function verifyArm64MachoBuffer(data: Buffer, expectedFiletypes: number[], label: string): void {
+function findOtoolPath(): string | null {
+  if (process.platform === 'win32') {
+    return null;
+  }
+  const candidates = [
+    process.env.OTOOL,
+    process.env.THEOS ? path.join(process.env.THEOS, 'toolchain', 'linux', 'iphone', 'bin', 'otool') : null,
+    path.join(os.homedir(), 'theos', 'toolchain', 'linux', 'iphone', 'bin', 'otool'),
+    '/opt/theos/toolchain/linux/iphone/bin/otool'
+  ].filter((x): x is string => Boolean(x));
+  for (const cand of candidates) {
+    if (fs.existsSync(cand)) {
+      return cand;
+    }
+  }
+  const probe = spawnSync('which', ['otool'], { encoding: 'utf8' });
+  if (probe.status === 0 && probe.stdout.trim()) {
+    return probe.stdout.trim();
+  }
+  return null;
+}
+
+function verifyArm64MachoBuffer(data: Buffer, expectedFiletypes: number[], label: string): { dylibs: string[] } {
   assert.ok(data.length >= 32, `Binary too small for ${label}`);
 
   const magic = data.readUInt32LE(0);
@@ -302,6 +327,7 @@ function verifyArm64MachoBuffer(data: Buffer, expectedFiletypes: number[], label
 
   let offset = 32;
   let minIosVersion: number | null = null;
+  const dylibs: string[] = [];
   for (let i = 0; i < ncmds; i++) {
     if (offset + 8 > data.length) {
       break;
@@ -313,6 +339,16 @@ function verifyArm64MachoBuffer(data: Buffer, expectedFiletypes: number[], label
       minIosVersion = data.readUInt32LE(offset + 8);
     } else if (cmd === LC_BUILD_VERSION && cmdsize >= 24) {
       minIosVersion = data.readUInt32LE(offset + 12);
+    } else if ((cmd === LC_LOAD_DYLIB || cmd === LC_LOAD_WEAK_DYLIB || cmd === LC_REEXPORT_DYLIB) && cmdsize >= 24) {
+      const nameOff = data.readUInt32LE(offset + 8);
+      if (nameOff < cmdsize && offset + cmdsize <= data.length) {
+        const raw = data.subarray(offset + nameOff, offset + cmdsize);
+        const nul = raw.indexOf(0);
+        const dylibPath = (nul === -1 ? raw : raw.subarray(0, nul)).toString('utf8');
+        if (dylibPath) {
+          dylibs.push(dylibPath);
+        }
+      }
     }
     offset += cmdsize;
   }
@@ -320,8 +356,13 @@ function verifyArm64MachoBuffer(data: Buffer, expectedFiletypes: number[], label
   assert.ok(minIosVersion !== null, `${label}: missing iOS min version load command`);
   const major = (minIosVersion >>> 16) & 0xffff;
   const minor = (minIosVersion >>> 8) & 0xff;
-  assert.ok(major === 7 && minor === 0, `${label}: expected deployment target iOS 7.0, got ${major}.${minor}`);
-  console.log(`  [OK] ${label}: 64-bit Mach-O arm64 (filetype=0x${filetype.toString(16).toUpperCase()}, minOS=${major}.${minor})`);
+  assert.ok(major + "." + minor === m.minIosVersion, `${label}: expected deployment target iOS ${m.minIosVersion}, got ${major}.${minor}`);
+  for (const dep of dylibs) {
+    assert.ok(!/Carbon/i.test(dep), `${label}: forbidden Carbon dependency detected in Mach-O LC_LOAD_DYLIB: ${dep}`);
+    assert.ok(!/WebKit/i.test(dep), `${label}: forbidden WebKit dependency detected in Mach-O LC_LOAD_DYLIB: ${dep}`);
+  }
+  console.log(`  [OK] ${label}: 64-bit Mach-O arm64 (filetype=0x${filetype.toString(16).toUpperCase()}, minOS=${major}.${minor}, dylibs=${dylibs.length})`);
+  return { dylibs };
 }
 
 function verifyIpa(): void {
@@ -331,28 +372,38 @@ function verifyIpa(): void {
   const zipBuf = fs.readFileSync(IPA_PATH);
   const entries = parseZipCentralDirectory(zipBuf);
 
-  const hasAppPrefix = Array.from(entries.keys()).some((name) => name.startsWith('Payload/IMBridge.app/'));
-  assert.ok(hasAppPrefix, 'Payload/IMBridge.app directory missing inside IPA');
+  const hasAppPrefix = Array.from(entries.keys()).some((name) => name.startsWith(`Payload/${m.name}.app/`));
+  assert.ok(hasAppPrefix, `Payload/${m.name}.app directory missing inside IPA`);
 
-  const exeBuf = readZipEntryBuffer(zipBuf, entries, 'Payload/IMBridge.app/IMBridge');
-  verifyArm64MachoBuffer(exeBuf, [MH_EXECUTE], 'IMBridge.app/IMBridge');
+  for (const entryName of entries.keys()) {
+    assert.ok(
+      !/(\.otf$|\.ttf$|latinmodern-math|\/fonts\/|vendor\/)/i.test(entryName),
+      `IPA mainBundle must not contain math fonts or vendor files: ${entryName}`
+    );
+  }
 
-  const infoBuf = readZipEntryBuffer(zipBuf, entries, 'Payload/IMBridge.app/Info.plist');
-  const info = asDict(parsePlistXml(infoBuf.toString('utf8')), 'Payload/IMBridge.app/Info.plist');
-  assert.equal(info.CFBundleIdentifier, 'com.local.imbridge');
-  assert.equal(info.CFBundleExecutable, 'IMBridge');
-  assert.equal(info.CFBundleName, 'IMBridge');
-  assert.equal(info.CFBundleDisplayName, 'IM Bridge');
-  assert.equal(info.MinimumOSVersion, '7.0');
+  const exeBuf = readZipEntryBuffer(zipBuf, entries, `Payload/${m.name}.app/${m.name}`);
+  verifyArm64MachoBuffer(exeBuf, [MH_EXECUTE], `${m.name}.app/${m.name}`);
+
+  assert.ok(!exeBuf.includes("UIApplicationMain"));
+  const infoBuf = readZipEntryBuffer(zipBuf, entries, `Payload/${m.name}.app/Info.plist`);
+  const info = asDict(parsePlistXml(infoBuf.toString('utf8')), `Payload/${m.name}.app/Info.plist`);
+  assert.equal(info.CFBundleIdentifier, m.bundleId);
+  assert.equal(info.CFBundleExecutable, m.name);
+  assert.equal(info.CFBundleName, m.name);
+  assert.equal(info.CFBundleDisplayName, m.displayName);
+  assert.equal(info.CFBundleShortVersionString, m.version);
+  assert.equal(info.CFBundleVersion, m.version);
+  assert.equal(info.MinimumOSVersion, m.minIosVersion);
   assert.equal(info.UIApplicationExitsOnSuspend, true);
 
   for (const [iconName, expectedDim] of Object.entries(EXPECTED_ICONS)) {
-    const iconBuf = readZipEntryBuffer(zipBuf, entries, `Payload/IMBridge.app/${iconName}`);
+    const iconBuf = readZipEntryBuffer(zipBuf, entries, `Payload/${m.name}.app/${iconName}`);
     const dims = parsePngDimensions(iconBuf);
     assert.deepEqual(dims, expectedDim, `${iconName}: expected ${expectedDim.join('x')}, got ${dims.join('x')}`);
   }
 
-  console.log(`  [OK] IPA ZIP structure, Info.plist, and all ${Object.keys(EXPECTED_ICONS).length} icons verified.`);
+  console.log(`  [OK] IPA ZIP structure, Info.plist, zero leaked math fonts, and all ${Object.keys(EXPECTED_ICONS).length} icons verified.`);
 }
 
 function toWslPath(winPath: string, env: NodeJS.ProcessEnv): string {
@@ -475,7 +526,9 @@ function verifyDeb(): void {
     assert.ok(fs.existsSync(prermFile), 'DEBIAN/prerm missing in DEB');
 
     const ctrlText = fs.readFileSync(controlFile, 'utf8');
-    assert.ok(ctrlText.includes('Package: com.local.imbridge'), 'DEBIAN/control missing Package: com.local.imbridge');
+    for (const line of ['Name: ' + m.displayName, 'Version: ' + m.version, 'Description: ' + m.description])
+      assert.ok(ctrlText.split(/\r?\n/).includes(line), 'Missing control field ' + line);
+    assert.ok(ctrlText.includes(`Package: ${m.bundleId}`), `DEBIAN/control missing Package: ${m.bundleId}`);
     assert.ok(ctrlText.includes('Architecture: iphoneos-arm'), 'DEBIAN/control missing Architecture');
     assert.ok(ctrlText.includes('Depends: mobilesubstrate'), 'DEBIAN/control missing Depends');
     assert.ok(ctrlText.includes('Conflicts: com.local.imagentbridge'), 'DEBIAN/control missing Conflicts: com.local.imagentbridge');
@@ -491,34 +544,29 @@ function verifyDeb(): void {
     assert.ok(postinstText.includes('ImagentMessage.dylib'), 'DEBIAN/postinst missing legacy ImagentMessage cleanup');
     assert.ok(postinstText.includes('MessageBulletin.bundle'), 'DEBIAN/postinst missing legacy MessageBulletin.bundle cleanup');
     assert.ok(postinstText.includes('/var/mobile/MessageBridge/.state'), 'DEBIAN/postinst missing legacy .state migration');
-    assert.ok(postinstText.includes('rm -rf /var/mobile/MessageBridge'), 'DEBIAN/postinst missing legacy MessageBridge dir cleanup');
-    assert.ok(postinstText.includes('/var/mobile/Library/IMBridge/state'), 'DEBIAN/postinst missing /var/mobile/Library/IMBridge/state initialization');
+    assert.ok(!postinstText.includes('rm -rf /var/mobile/MessageBridge'), 'Keep legacy user data');
+    assert.ok(postinstText.includes(`${m.runtimeDir}/state`), `DEBIAN/postinst missing ${m.runtimeDir}/state initialization`);
+    assert.ok(postinstText.includes(`${m.runtimeDir}/fonts`), `DEBIAN/postinst missing ${m.runtimeDir}/fonts initialization`);
+    assert.ok(postinstText.includes('latinmodern-math.otf') && postinstText.includes('latinmodern-math.plist'), 'DEBIAN/postinst missing math font permissions setup');
     assert.ok(
-      postinstText.includes('mv -f /var/mobile/Library/IMBridge/banner.plist /var/mobile/Library/IMBridge/banner.plist.bak'),
-      'DEBIAN/postinst missing legacy banner.plist -> banner.plist.bak backup cleanup'
+      postinstText.includes('deepseek.json') &&
+        postinstText.includes('"llmUrl": "https://api.deepseek.com"') &&
+        postinstText.includes('"llmApiKey": ""') &&
+        postinstText.includes('"llmModel": "deepseek-flash"') &&
+        !postinstText.includes('"api_url"'),
+      'DEBIAN/postinst missing 3-field deepseek.json initialization'
     );
-    assert.ok(!postinstText.includes('PLIST_EOF'), 'DEBIAN/postinst must no longer emit banner.plist');
-    assert.ok(!postinstText.includes('> /var/mobile/Library/IMBridge/banner.plist'), 'DEBIAN/postinst must not write banner.plist');
-    assert.ok(!postinstText.includes('<key>banner</key>'), 'DEBIAN/postinst must not contain plist XML template');
-    assert.ok(postinstText.includes('/var/mobile/Library/IMBridge/banner.json'), 'DEBIAN/postinst missing /var/mobile/Library/IMBridge/banner.json initialization');
-    const jsonMatch = /<<'JSON_EOF'\r?\n([\s\S]*?)\r?\nJSON_EOF/.exec(postinstText);
-    assert.ok(jsonMatch, 'DEBIAN/postinst missing JSON_EOF heredoc');
-    const defaultBannerJson = JSON.parse(jsonMatch[1]) as {
-      banner?: { top_offset_ratio?: number; show_title?: boolean; font_size?: number };
-      apps?: Record<string, { show_title?: boolean; font_size?: number }>;
-    };
-    assert.equal(defaultBannerJson.banner?.top_offset_ratio, 0.9);
-    assert.equal(defaultBannerJson.banner?.show_title, false);
-    assert.equal(defaultBannerJson.banner?.font_size, 15.0);
-    assert.equal(defaultBannerJson.apps?.['com.apple.MobileSMS']?.show_title, true);
-    assert.equal(defaultBannerJson.apps?.['com.apple.mobileslideshow']?.font_size, 5);
+    assert.ok(postinstText.includes('chmod 0600') && postinstText.includes('deepseek.json'), 'DEBIAN/postinst must enforce 0600 on deepseek.json');
     assert.ok(
-      postinstText.includes('chmod 0644 /var/mobile/Library/IMBridge/state /var/mobile/Library/IMBridge/banner.json'),
-      'DEBIAN/postinst missing 0644 permission for banner.json'
+      postinstText.includes('test.md') &&
+        postinstText.includes('# 一元二次方程与混合测试') &&
+        postinstText.includes('总价为 $100。'),
+      'DEBIAN/postinst missing verbatim test.md initialization'
     );
+    assert.ok(postinstText.includes('chmod 0644') && postinstText.includes('test.md'), 'DEBIAN/postinst must enforce 0644 on test.md');
+    assert.ok(!postinstText.includes("banner.json"));
     assert.ok(postinstText.includes('chown root:wheel'), 'DEBIAN/postinst missing chown root:wheel');
-    assert.ok(postinstText.includes('chown -R root:wheel /System/Library/BulletinBoardPlugins/IMBridgeBulletin.bundle'), 'DEBIAN/postinst missing bundle chown root:wheel');
-    assert.ok(postinstText.includes('launchctl load -w /Library/LaunchDaemons/com.local.imbridged.plist'), 'DEBIAN/postinst missing LaunchDaemon load');
+    assert.ok(postinstText.includes(`launchctl load -w /Library/LaunchDaemons/${m.daemonLabel}.plist`), 'DEBIAN/postinst missing LaunchDaemon load');
     assert.ok(postinstText.includes('killall -9 imagent'), 'DEBIAN/postinst missing imagent restart');
     assert.ok(postinstText.includes('killall -9 MobileSMS'), 'DEBIAN/postinst missing MobileSMS restart');
     assert.ok(postinstText.includes('killall -9 SpringBoard'), 'DEBIAN/postinst missing SpringBoard restart');
@@ -527,55 +575,145 @@ function verifyDeb(): void {
     assert.ok(prermText.startsWith('#!/bin/sh'), 'DEBIAN/prerm must start with #!/bin/sh');
     assert.ok(prermText.includes('export PATH="/usr/sbin:/usr/bin:/sbin:/bin:$PATH"'), 'DEBIAN/prerm missing explicit PATH');
     assert.ok(!prermText.includes('/bin/launchctl'), 'DEBIAN/prerm must not hardcode /bin/launchctl');
-    assert.ok(prermText.includes('launchctl unload /Library/LaunchDaemons/com.local.imbridged.plist'), 'DEBIAN/prerm missing LaunchDaemon unload');
+    assert.ok(prermText.includes(`launchctl unload /Library/LaunchDaemons/${m.daemonLabel}.plist`), 'DEBIAN/prerm missing LaunchDaemon unload');
 
     const dataModes = parseTarListingModes(dataListing);
-    assertArchiveMode(dataModes, './Library/MobileSubstrate/DynamicLibraries/IMBridgeIM.dylib', '-rwxr-xr-x');
-    assertArchiveMode(dataModes, './Library/MobileSubstrate/DynamicLibraries/IMBridgeIM.plist', '-rw-r--r--');
-    assertArchiveMode(dataModes, './Library/MobileSubstrate/DynamicLibraries/IMBridgeSpringBoard.dylib', '-rwxr-xr-x');
-    assertArchiveMode(dataModes, './Library/MobileSubstrate/DynamicLibraries/IMBridgeSpringBoard.plist', '-rw-r--r--');
-    assertArchiveMode(dataModes, './System/Library/BulletinBoardPlugins/IMBridgeBulletin.bundle/IMBridgeBulletin', '-rwxr-xr-x');
-    assertArchiveMode(dataModes, './System/Library/BulletinBoardPlugins/IMBridgeBulletin.bundle/Info.plist', '-rw-r--r--');
-    assertArchiveMode(dataModes, './usr/local/bin/imbridged', '-rwxr-xr-x');
-    assertArchiveMode(dataModes, './Library/LaunchDaemons/com.local.imbridged.plist', '-rw-r--r--');
+    assertArchiveMode(dataModes, `./Library/MobileSubstrate/DynamicLibraries/${m.tweakName}.dylib`, '-rwxr-xr-x');
+    assertArchiveMode(dataModes, `./Library/MobileSubstrate/DynamicLibraries/${m.tweakName}.plist`, '-rw-r--r--');
+    assert.doesNotMatch(dataListing, /AirImessage7IM\.|AirImessage7SpringBoard|BulletinBoardPlugins|banner\.json|vendor\/|\.(?:c|m|h|py)$/);
+    assertArchiveMode(dataModes, `./usr/local/bin/${m.daemonName}`, '-rwxr-xr-x');
+    assertArchiveMode(dataModes, `./Library/LaunchDaemons/${m.daemonLabel}.plist`, '-rw-r--r--');
 
-    const msgDylib = path.join(dataDir, 'Library', 'MobileSubstrate', 'DynamicLibraries', 'IMBridgeIM.dylib');
-    const msgPlist = path.join(dataDir, 'Library', 'MobileSubstrate', 'DynamicLibraries', 'IMBridgeIM.plist');
-    const tweakDylib = path.join(dataDir, 'Library', 'MobileSubstrate', 'DynamicLibraries', 'IMBridgeSpringBoard.dylib');
-    const tweakPlist = path.join(dataDir, 'Library', 'MobileSubstrate', 'DynamicLibraries', 'IMBridgeSpringBoard.plist');
-    const bbBin = path.join(dataDir, 'System', 'Library', 'BulletinBoardPlugins', 'IMBridgeBulletin.bundle', 'IMBridgeBulletin');
-    const bbPlist = path.join(dataDir, 'System', 'Library', 'BulletinBoardPlugins', 'IMBridgeBulletin.bundle', 'Info.plist');
-    const daemonBin = path.join(dataDir, 'usr', 'local', 'bin', 'imbridged');
-    const ldPlist = path.join(dataDir, 'Library', 'LaunchDaemons', 'com.local.imbridged.plist');
+    const relRuntime = m.runtimeDir.replace(/^\//, '');
+    assertArchiveMode(dataModes, `./${relRuntime}/fonts/latinmodern-math.otf`, '-rw-r--r--');
+    assertArchiveMode(dataModes, `./${relRuntime}/fonts/latinmodern-math.plist`, '-rw-r--r--');
 
-    verifyArm64MachoBuffer(fs.readFileSync(msgDylib), [MH_DYLIB], 'IMBridgeIM.dylib');
-    verifyArm64MachoBuffer(fs.readFileSync(tweakDylib), [MH_DYLIB], 'IMBridgeSpringBoard.dylib');
-    verifyArm64MachoBuffer(fs.readFileSync(bbBin), [MH_BUNDLE, MH_DYLIB], 'IMBridgeBulletin.bundle/IMBridgeBulletin');
-    verifyArm64MachoBuffer(fs.readFileSync(daemonBin), [MH_EXECUTE], 'usr/local/bin/imbridged');
+    const msgDylib = path.join(dataDir, 'Library', 'MobileSubstrate', 'DynamicLibraries', `${m.tweakName}.dylib`);
+    const msgPlist = path.join(dataDir, 'Library', 'MobileSubstrate', 'DynamicLibraries', `${m.tweakName}.plist`);
+    const daemonBin = path.join(dataDir, 'usr', 'local', 'bin', m.daemonName);
+    const ldPlist = path.join(dataDir, 'Library', 'LaunchDaemons', `${m.daemonLabel}.plist`);
+    const fontOtf = path.join(dataDir, relRuntime, 'fonts', 'latinmodern-math.otf');
+    const fontPlist = path.join(dataDir, relRuntime, 'fonts', 'latinmodern-math.plist');
 
-    const mp = asDict(parsePlistXml(fs.readFileSync(msgPlist, 'utf8')), 'IMBridgeIM.plist');
-    const mpFilter = asDict(mp.Filter, 'IMBridgeIM.plist Filter');
-    assert.ok(Array.isArray(mpFilter.Executables) && mpFilter.Executables.includes('MobileSMS'));
-    assert.ok(Array.isArray(mpFilter.Executables) && mpFilter.Executables.includes('imagent'));
+    assert.ok(fs.existsSync(fontOtf) && fs.statSync(fontOtf).size > 10000, 'DEB math font latinmodern-math.otf missing or empty');
+    const fontPlistDict = asDict(parsePlistXml(fs.readFileSync(fontPlist, 'utf8')), 'latinmodern-math.plist');
+    assert.ok(Object.keys(fontPlistDict).length > 0, 'latinmodern-math.plist must be valid non-empty plist');
 
-    const tp = asDict(parsePlistXml(fs.readFileSync(tweakPlist, 'utf8')), 'IMBridgeSpringBoard.plist');
-    const tpFilter = asDict(tp.Filter, 'IMBridgeSpringBoard.plist Filter');
-    assert.ok(Array.isArray(tpFilter.Bundles) && tpFilter.Bundles.includes('com.apple.springboard'));
+    const dylibMacho = verifyArm64MachoBuffer(fs.readFileSync(msgDylib), [MH_DYLIB], `${m.tweakName}.dylib`);
+    assert.ok(
+      dylibMacho.dylibs.some((d) => d.includes('CoreText.framework/CoreText')),
+      `${m.tweakName}.dylib must link CoreText.framework`
+    );
+    verifyArm64MachoBuffer(fs.readFileSync(daemonBin), [MH_EXECUTE], `usr/local/bin/${m.daemonName}`);
 
-    const bp = asDict(parsePlistXml(fs.readFileSync(bbPlist, 'utf8')), 'IMBridgeBulletin.bundle/Info.plist');
-    assert.equal(bp.CFBundleIdentifier, 'com.local.imbridge.bulletin');
-    assert.equal(bp.NSPrincipalClass, 'IMBridgeBulletinDataProvider');
+    const otoolBin = findOtoolPath();
+    if (otoolBin) {
+      for (const targetBin of [msgDylib, daemonBin]) {
+        const otoolOut = runCommand(otoolBin, ['-L', targetBin], env);
+        assert.ok(!/Carbon/i.test(otoolOut), `otool -L found forbidden Carbon dependency in ${targetBin}:\n${otoolOut}`);
+        assert.ok(!/WebKit/i.test(otoolOut), `otool -L found forbidden WebKit dependency in ${targetBin}:\n${otoolOut}`);
+      }
+      const dylibDeps = runCommand(otoolBin, ['-L', msgDylib], env);
+      assert.ok(dylibDeps.includes('CoreText.framework/CoreText'), `otool -L missing CoreText.framework in ${msgDylib}`);
+      console.log(`  [OK] otool -L verified zero Carbon and valid CoreText dependency.`);
+    }
 
-    const lp = asDict(parsePlistXml(fs.readFileSync(ldPlist, 'utf8')), 'com.local.imbridged.plist');
-    assert.equal(lp.Label, 'com.local.imbridged');
-    assert.deepEqual(lp.ProgramArguments, ['/usr/local/bin/imbridged']);
+    const mp = asDict(parsePlistXml(fs.readFileSync(msgPlist, 'utf8')), `${m.tweakName}.plist`);
+    const mpFilter = asDict(mp.Filter, `${m.tweakName}.plist Filter`);
+    assert.equal(mpFilter.Mode, 'Any');
+    assert.deepEqual(mpFilter.Executables, ['MobileSMS','SpringBoard','imagent']);
+    assert.deepEqual(mpFilter.Bundles, ['com.apple.MobileSMS','com.apple.springboard']);
+    const binary = fs.readFileSync(msgDylib);
+    for (const symbol of [
+      'CKTypingIndicatorLayer',
+      'startPulseAnimation',
+      'SBApplicationIcon',
+      'Icon-On-76@2x.png',
+      'AirRichTextRenderer',
+      'AirMathAttachment',
+      'AirMathDrawing',
+      'MTMathListBuilder',
+      'MTTypesetter',
+      'air_md_parse',
+      'air_math_layout_fit'
+    ]) {
+      assert.ok(binary.includes(symbol), `Missing expected symbol in ${m.tweakName}.dylib: ${symbol}`);
+    }
+    for (const forbidden of [
+      'SBBannerController',
+      'Carbon.framework',
+      'MTMathUILabel',
+      'WKWebView',
+      'UIWebView',
+      'CGBitmapContextCreate',
+      'getValue:size:'
+    ]) {
+      assert.ok(!binary.includes(forbidden), `Forbidden symbol/API found in ${m.tweakName}.dylib: ${forbidden}`);
+    }
+
+    const lp = asDict(parsePlistXml(fs.readFileSync(ldPlist, 'utf8')), `${m.daemonLabel}.plist`);
+    assert.equal(lp.Label, m.daemonLabel);
+    assert.deepEqual(lp.ProgramArguments, [`/usr/local/bin/${m.daemonName}`]);
     assert.equal(lp.RunAtLoad, true);
     assert.equal(lp.KeepAlive, true);
 
-    console.log('  [OK] DEB DEBIAN/{control,postinst,prerm}, paths, permissions, plists, and all 4 arm64 Mach-O binaries verified.');
+    console.log('  [OK] DEB DEBIAN/{control,postinst,prerm}, fonts (0644), paths, permissions, plists, and both arm64 Mach-O binaries verified.');
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+}
+
+function collectFilesRecursive(dir: string): string[] {
+  const out: string[] = [];
+  if (!fs.existsSync(dir)) return out;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      out.push(...collectFilesRecursive(full));
+    } else if (entry.isFile()) {
+      out.push(full);
+    }
+  }
+  return out;
+}
+
+function stripCommentsForScan(src: string): string {
+  return src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '');
+}
+
+function verifyStaticNoCarbonNoBitmap(): void {
+  const richtextFiles = collectFilesRecursive(path.join(REPO_ROOT, 'src', 'richtext'));
+  assert.ok(richtextFiles.length > 0, 'Missing src/richtext/ files');
+
+  const msgHookPath = path.join(REPO_ROOT, 'src', 'imessage', 'MessageHook.m');
+  assert.ok(fs.existsSync(msgHookPath), 'Missing src/imessage/MessageHook.m');
+
+  const iosMathCodeFiles = [
+    ...collectFilesRecursive(path.join(REPO_ROOT, 'vendor', 'iosMath', 'lib')),
+    ...collectFilesRecursive(path.join(REPO_ROOT, 'vendor', 'iosMath', 'render'))
+  ];
+  assert.ok(iosMathCodeFiles.length > 0, 'Missing vendor/iosMath/{lib,render} files');
+
+  const forbiddenGlobal = /\b(Carbon\.framework|UIGraphicsBeginImageContext|UIGraphicsBeginImageContextWithOptions|UIGraphicsGetImageFromCurrentImageContext|CGBitmapContextCreate|UIWebView|WKWebView|MTMathUILabel|NSHTMLTextDocumentType)\b|<Carbon\//;
+
+  for (const file of [...richtextFiles, msgHookPath, ...iosMathCodeFiles]) {
+    const raw = fs.readFileSync(file, 'utf8');
+    const codeOnly = stripCommentsForScan(raw);
+    const match = forbiddenGlobal.exec(codeOnly);
+    assert.ok(match === null, `Forbidden Carbon/bitmap/WebView token "${match?.[0]}" in ${file}`);
+    assert.ok(!codeOnly.includes('getValue:size:'), `Forbidden iOS 11+ getValue:size: API in ${file}`);
+  }
+
+  for (const file of [...richtextFiles, ...iosMathCodeFiles]) {
+    const codeOnly = stripCommentsForScan(fs.readFileSync(file, 'utf8'));
+    const withoutContainerSig = codeOnly.replace(/-\s*\(\s*(?:nullable\s+)?UIImage\s*\*\s*\)\s*imageForBounds\s*:/g, '');
+    assert.ok(!/\bUIImage\b/.test(withoutContainerSig), `Forbidden UIImage usage in pure-vector math path: ${file}`);
+  }
+
+  const attachImpl = fs.readFileSync(path.join(REPO_ROOT, 'src', 'richtext', 'AirMathAttachment.m'), 'utf8');
+  assert.match(attachImpl, /-\s*\(\s*UIImage\s*\*\s*\)\s*imageForBounds:[\s\S]*?return\s+nil\s*;/, 'AirMathAttachment imageForBounds: must return nil');
+
+  console.log('  [OK] Static zero-Carbon and zero-bitmap-math checks passed for src/richtext/, MessageHook.m, and vendor/iosMath.');
 }
 
 function verifyFlatWorkspace(): void {
@@ -602,6 +740,9 @@ function verifyFlatWorkspace(): void {
 }
 
 function verifyDistInstaller(): void {
+  const uninstall = path.join(DIST_DIR, "uninstall-ipa-deb.ts");
+  assert.equal(fs.readFileSync(uninstall, "utf8"), fs.readFileSync(path.join(import.meta.dirname, "uninstall-ipa-deb.ts"), "utf8"));
+  assert.match(execFileSync(process.execPath, [uninstall, "--help"], { encoding: "utf8" }), /both\|ipa\|deb/);
   assert.ok(fs.existsSync(DIST_DIR) && fs.statSync(DIST_DIR).isDirectory(), `Missing dist directory: ${DIST_DIR}`);
   const allowedSubdirs = new Set(['libimobiledevice.1.2.1-r1122-win-x64']);
   const unexpectedSubdirs = fs
@@ -615,12 +756,12 @@ function verifyDistInstaller(): void {
 
   assert.ok(fs.existsSync(INSTALL_SCRIPT_PATH) && fs.statSync(INSTALL_SCRIPT_PATH).isFile(), `Missing USB installer at ${INSTALL_SCRIPT_PATH}`);
   const installerText = fs.readFileSync(INSTALL_SCRIPT_PATH, 'utf8');
-  assert.ok(installerText.includes('IMBridge.ipa'), 'install-ipa-deb.ts must reference IMBridge.ipa');
-  assert.ok(installerText.includes('com.local.imbridge_1.0.0_iphoneos-arm.deb'), 'install-ipa-deb.ts must reference com.local.imbridge_1.0.0_iphoneos-arm.deb');
-  assert.ok(installerText.includes("const DEB_PACKAGE_ID = 'com.local.imbridge'"), 'install-ipa-deb.ts must verify com.local.imbridge');
-  assert.ok(installerText.includes("const DAEMON_LABEL = 'com.local.imbridged'"), 'install-ipa-deb.ts must check com.local.imbridged');
+  assert.ok(installerText.includes(ipa), `install-ipa-deb.ts must reference ${m.name}.ipa`);
+  assert.ok(installerText.includes(deb), `install-ipa-deb.ts must reference ${deb}`);
+  assert.ok(installerText.includes(`const DEB_PACKAGE_ID = '${m.bundleId}'`), `install-ipa-deb.ts must verify ${m.bundleId}`);
+  assert.ok(installerText.includes(`const DAEMON_LABEL = '${m.daemonLabel}'`), `install-ipa-deb.ts must check ${m.daemonLabel}`);
   assert.ok(installerText.includes("const LEGACY_IPA_BUNDLE_ID = 'com.local.imagentbridge'"), 'install-ipa-deb.ts must define LEGACY_IPA_BUNDLE_ID');
-  assert.ok(installerText.includes("'-U', LEGACY_IPA_BUNDLE_ID"), 'install-ipa-deb.ts must uninstall legacy IPA before installing IMBridge.ipa');
+  assert.ok(installerText.includes("'-U', LEGACY_IPA_BUNDLE_ID"), `install-ipa-deb.ts must uninstall legacy IPA before installing ${m.name}.ipa`);
   const legacyAppMatches = installerText.match(/com\.local\.imagentbridge(?!daemon)/g) ?? [];
   assert.equal(legacyAppMatches.length, 1, 'install-ipa-deb.ts may only reference com.local.imagentbridge once for legacy IPA uninstall');
   assert.ok(!installerText.includes('com.local.messagebulletindaemon'), 'install-ipa-deb.ts must not reference legacy com.local.messagebulletindaemon');
@@ -637,6 +778,8 @@ function verifyDistInstaller(): void {
 }
 
 function main(): void {
+  syncManifest(true);
+  verifyStaticNoCarbonNoBitmap();
   verifyIpa();
   verifyDeb();
   verifyDistInstaller();

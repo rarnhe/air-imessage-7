@@ -1,25 +1,26 @@
-ifeq ($(IMBRIDGE_IN_SANDBOX),1)
-TARGET := iphone:clang:11.4:7.0
-ARCHS := arm64
+ifeq ($(AIRIMESSAGE7_IN_SANDBOX),1)
+include manifest.mk
+TARGET := iphone:clang:$(SDK_VERSION):$(MIN_IOS)
+ARCHS := $(APP_ARCHS)
 FINALPACKAGE := 1
-PACKAGE_VERSION := 1.0.0
+PACKAGE_VERSION := $(APP_VERSION)
 
 include $(THEOS)/makefiles/common.mk
 
-APPLICATION_NAME = IMBridge
-IMBridge_FILES = main.m
-IMBridge_FRAMEWORKS = UIKit Foundation AudioToolbox
-IMBridge_CFLAGS = -fobjc-arc -fno-objc-exceptions -fno-exceptions -fno-threadsafe-statics -Wno-expansion-to-defined -Wno-deprecated-declarations
+APPLICATION_NAME = $(APP_NAME)
+$(APP_NAME)_FILES = main.m
+$(APP_NAME)_FRAMEWORKS = Foundation
+$(APP_NAME)_CFLAGS = -fobjc-arc -fobjc-exceptions -fno-exceptions -fno-threadsafe-statics -Wno-expansion-to-defined -Wno-deprecated-declarations
 
-SUBPROJECTS += daemon springboard bulletin imessage
+SUBPROJECTS += daemon imessage
 
 include $(THEOS_MAKE_PATH)/application.mk
 include $(THEOS_MAKE_PATH)/aggregate.mk
 
 after-stage::
 	mkdir -p "$(THEOS_STAGING_DIR)/Library/LaunchDaemons"
-	cp -f "$(THEOS_PROJECT_DIR)/com.local.imbridged.plist" "$(THEOS_STAGING_DIR)/Library/LaunchDaemons/com.local.imbridged.plist"
-	chmod 0644 "$(THEOS_STAGING_DIR)/Library/LaunchDaemons/com.local.imbridged.plist"
+	cp -f "$(THEOS_PROJECT_DIR)/$(DAEMON_LABEL).plist" "$(THEOS_STAGING_DIR)/Library/LaunchDaemons/$(DAEMON_LABEL).plist"
+	chmod 0644 "$(THEOS_STAGING_DIR)/Library/LaunchDaemons/$(DAEMON_LABEL).plist"
 else
 .PHONY: all package stage clean
 
@@ -27,5 +28,5 @@ all package stage:
 	@bash "$(abspath $(dir $(lastword $(MAKEFILE_LIST)))/../scripts/build.sh)"
 
 clean:
-	@rm -rf /tmp/imbridge-build /tmp/imagent-build "$(abspath $(dir $(lastword $(MAKEFILE_LIST)))/../dist)"
+	@rm -rf /tmp/airimessage7-build /tmp/imagent-build "$(abspath $(dir $(lastword $(MAKEFILE_LIST)))/../dist)"
 endif

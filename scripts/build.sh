@@ -8,6 +8,7 @@ else
     REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 fi
 
+source <(tr -d '\r' < "${REPO_ROOT}/src/manifest.mk")
 CACHE_DIR="${REPO_ROOT}/.theos-cache"
 
 if [[ -z "${THEOS:-}" ]]; then
@@ -103,14 +104,14 @@ if [[ ! -e "${THEOS}/vendor/lib/.git" ]]; then
     mkdir -p "${THEOS}/vendor/lib/.git"
 fi
 
-# 2. Auto-bootstrap iPhoneOS11.4.sdk
-if [[ ! -d "${THEOS}/sdks/iPhoneOS11.4.sdk/System/Library/Frameworks/Foundation.framework" ]]; then
-    if [[ -f "${CACHE_DIR}/iPhoneOS11.4.sdk.tar.xz" ]]; then
-        echo "[theos] Installing iPhoneOS11.4.sdk into ${THEOS}/sdks/..."
+# 2. Auto-bootstrap iPhoneOS${SDK_VERSION}.sdk
+if [[ ! -d "${THEOS}/sdks/iPhoneOS${SDK_VERSION}.sdk/System/Library/Frameworks/Foundation.framework" ]]; then
+    if [[ -f "${CACHE_DIR}/iPhoneOS${SDK_VERSION}.sdk.tar.xz" ]]; then
+        echo "[theos] Installing iPhoneOS${SDK_VERSION}.sdk into ${THEOS}/sdks/..."
         mkdir -p "${THEOS}/sdks"
-        tar -xJf "${CACHE_DIR}/iPhoneOS11.4.sdk.tar.xz" -C "${THEOS}/sdks"
+        tar -xJf "${CACHE_DIR}/iPhoneOS${SDK_VERSION}.sdk.tar.xz" -C "${THEOS}/sdks"
     else
-        echo "ERROR: iPhoneOS11.4.sdk missing under ${THEOS}/sdks. Run 'node scripts/build-ios7.ts' to bootstrap." >&2
+        echo "ERROR: iPhoneOS${SDK_VERSION}.sdk missing under ${THEOS}/sdks. Run 'node scripts/build-ios7.ts' to bootstrap." >&2
         exit 1
     fi
 fi
@@ -150,7 +151,7 @@ if ! command -v ldid >/dev/null 2>&1; then
     fi
 fi
 
-for req_cmd in make zip dpkg-deb; do
+for req_cmd in make zip dpkg-deb od awk; do
     if ! command -v "${req_cmd}" >/dev/null 2>&1; then
         echo "ERROR: Required build tool '${req_cmd}' not found. On Ubuntu/WSL2 run: sudo apt-get update && sudo apt-get install -y make zip unzip dpkg xz-utils" >&2
         exit 1
@@ -158,21 +159,66 @@ for req_cmd in make zip dpkg-deb; do
 done
 
 OUT_DIR="${OUT_DIR:-${REPO_ROOT}/dist}"
-BUILD_ROOT="$(mktemp -d /tmp/imbridge-build.XXXXXX)"
+BUILD_ROOT="$(mktemp -d /tmp/airimessage7-build.XXXXXX)"
 trap 'rm -rf "${BUILD_ROOT}"' EXIT
 
 STAGE_SRC="${BUILD_ROOT}/src"
-mkdir -p "${STAGE_SRC}" "${OUT_DIR}"
+STAGE_VENDOR="${BUILD_ROOT}/vendor"
+mkdir -p "${STAGE_SRC}" "${OUT_DIR}" \
+    "${STAGE_VENDOR}/md4c" \
+    "${STAGE_VENDOR}/iosMath/lib" \
+    "${STAGE_VENDOR}/iosMath/render/internal"
 
 # Copy src/ to out-of-tree build directory so workspace src/ never gets nested .theos/ or obj/ dirs
 cp -a "${REPO_ROOT}/src/." "${STAGE_SRC}/"
+cp -a "${REPO_ROOT}/Resources" "${STAGE_SRC}/Resources"
+
+# Copy only required md4c and iosMath core files to sandbox vendor/ (never bundle vendor/ wholesale into packages)
+cp -f \
+    "${REPO_ROOT}/vendor/md4c/md4c.c" \
+    "${REPO_ROOT}/vendor/md4c/md4c.h" \
+    "${REPO_ROOT}/vendor/md4c/entity.c" \
+    "${REPO_ROOT}/vendor/md4c/entity.h" \
+    "${STAGE_VENDOR}/md4c/"
+cp -f \
+    "${REPO_ROOT}/vendor/iosMath/lib/MTMathAtomFactory.h" \
+    "${REPO_ROOT}/vendor/iosMath/lib/MTMathAtomFactory.m" \
+    "${REPO_ROOT}/vendor/iosMath/lib/MTMathList.h" \
+    "${REPO_ROOT}/vendor/iosMath/lib/MTMathList.m" \
+    "${REPO_ROOT}/vendor/iosMath/lib/MTMathListBuilder.h" \
+    "${REPO_ROOT}/vendor/iosMath/lib/MTMathListBuilder.m" \
+    "${REPO_ROOT}/vendor/iosMath/lib/MTUnicode.h" \
+    "${REPO_ROOT}/vendor/iosMath/lib/MTUnicode.m" \
+    "${STAGE_VENDOR}/iosMath/lib/"
+cp -f \
+    "${REPO_ROOT}/vendor/iosMath/render/MTConfig.h" \
+    "${REPO_ROOT}/vendor/iosMath/render/MTFont.h" \
+    "${REPO_ROOT}/vendor/iosMath/render/MTFont.m" \
+    "${REPO_ROOT}/vendor/iosMath/render/MTFontManager.h" \
+    "${REPO_ROOT}/vendor/iosMath/render/MTFontManager.m" \
+    "${REPO_ROOT}/vendor/iosMath/render/MTMathListDisplay.h" \
+    "${REPO_ROOT}/vendor/iosMath/render/MTMathListDisplay.m" \
+    "${REPO_ROOT}/vendor/iosMath/render/UIColor+HexString.h" \
+    "${REPO_ROOT}/vendor/iosMath/render/UIColor+HexString.m" \
+    "${STAGE_VENDOR}/iosMath/render/"
+cp -f \
+    "${REPO_ROOT}/vendor/iosMath/render/internal/MTFont+Internal.h" \
+    "${REPO_ROOT}/vendor/iosMath/render/internal/MTFontMathTable.h" \
+    "${REPO_ROOT}/vendor/iosMath/render/internal/MTFontMathTable.m" \
+    "${REPO_ROOT}/vendor/iosMath/render/internal/MTMathListDisplayInternal.h" \
+    "${REPO_ROOT}/vendor/iosMath/render/internal/MTTypesetter.h" \
+    "${REPO_ROOT}/vendor/iosMath/render/internal/MTTypesetter.m" \
+    "${STAGE_VENDOR}/iosMath/render/internal/"
+
+# Embed exact UTF-8 bytes without requiring Node inside WSL.
+bash -s -- "${STAGE_SRC}/daemon/config.js" < <(tr -d '\r' < "${REPO_ROOT}/scripts/embed-config.sh") > "${STAGE_SRC}/daemon/config.inc"
 
 # Strip any CRLF line endings from Windows checkouts inside the sandbox only
-find "${STAGE_SRC}" -type f \( -name "Makefile" -o -name "*.mk" -o -name "*.m" -o -name "*.h" -o -name "*.c" -o -name "*.plist" -o -name "control" -o -name "*.sh" \) -exec sed -i 's/\r$//' {} +
+find "${STAGE_SRC}" "${STAGE_VENDOR}" -type f \( -name "Makefile" -o -name "*.mk" -o -name "*.m" -o -name "*.h" -o -name "*.c" -o -name "*.plist" -o -name "control" -o -name "*.sh" \) -exec sed -i 's/\r$//' {} +
 
-echo "==> Building iOS 7.0 arm64 targets via Theos (THEOS=${THEOS})..."
+echo "==> Building iOS ${MIN_IOS} ${APP_ARCHS} targets via Theos (THEOS=${THEOS})..."
 make -C "${STAGE_SRC}" stage \
-    IMBRIDGE_IN_SANDBOX=1 \
+    AIRIMESSAGE7_IN_SANDBOX=1 \
     THEOS="${THEOS}" \
     MESSAGES=yes
 
@@ -182,20 +228,20 @@ if [[ ! -d "${THEOS_STAGE}" ]]; then
     exit 1
 fi
 
-# 1. Package headless .ipa (Payload/IMBridge.app/)
+# 1. Package headless .ipa (Payload/${APP_NAME}.app/)
 IPA_WORK="${BUILD_ROOT}/ipa_work"
 mkdir -p "${IPA_WORK}/Payload"
-if [[ ! -d "${THEOS_STAGE}/Applications/IMBridge.app" ]]; then
-    echo "ERROR: IMBridge.app missing from staging directory" >&2
+if [[ ! -d "${THEOS_STAGE}/Applications/${APP_NAME}.app" ]]; then
+    echo "ERROR: ${APP_NAME}.app missing from staging directory" >&2
     exit 1
 fi
 
-cp -a "${THEOS_STAGE}/Applications/IMBridge.app" "${IPA_WORK}/Payload/IMBridge.app"
+cp -a "${THEOS_STAGE}/Applications/${APP_NAME}.app" "${IPA_WORK}/Payload/${APP_NAME}.app"
 # Ensure all Resources (Info.plist, Icon-*.png, Icon-On-*.png) are present in the app bundle
-cp -a "${STAGE_SRC}/Resources/." "${IPA_WORK}/Payload/IMBridge.app/"
-chmod 0755 "${IPA_WORK}/Payload/IMBridge.app/IMBridge"
+cp -a "${STAGE_SRC}/Resources/." "${IPA_WORK}/Payload/${APP_NAME}.app/"
+chmod 0755 "${IPA_WORK}/Payload/${APP_NAME}.app/${APP_NAME}"
 
-IPA_PATH="${OUT_DIR}/IMBridge.ipa"
+IPA_PATH="${OUT_DIR}/${APP_NAME}.ipa"
 rm -f "${IPA_PATH}"
 (
     cd "${IPA_WORK}"
@@ -203,33 +249,35 @@ rm -f "${IPA_PATH}"
 )
 echo "==> Built IPA: ${IPA_PATH}"
 
-# 2. Package jailbreak .deb (MobileSubstrate tweaks + BulletinBoard bundle + daemon + LaunchDaemon plist)
+# 2. Package jailbreak .deb (MobileSubstrate tweak + daemon + LaunchDaemon plist + math fonts)
 DEB_WORK="${BUILD_ROOT}/deb_work"
-mkdir -p "${DEB_WORK}/DEBIAN"
+mkdir -p "${DEB_WORK}/DEBIAN" "${DEB_WORK}${RUNTIME_DIR}/fonts"
 
 cp -a "${THEOS_STAGE}/." "${DEB_WORK}/"
 rm -rf "${DEB_WORK}/Applications"
 
+# Install isolated math font and metrics table into manifest-derived RUNTIME_DIR/fonts/ (never inside IPA mainBundle)
+cp -f "${REPO_ROOT}/vendor/iosMath/fonts/latinmodern-math.otf" "${DEB_WORK}${RUNTIME_DIR}/fonts/latinmodern-math.otf"
+cp -f "${REPO_ROOT}/vendor/iosMath/fonts/latinmodern-math.plist" "${DEB_WORK}${RUNTIME_DIR}/fonts/latinmodern-math.plist"
+
 # Normalize permissions inside deb staging root
 find "${DEB_WORK}" -type d -exec chmod 0755 {} +
-chmod 0755 "${DEB_WORK}/usr/local/bin/imbridged"
-chmod 0755 "${DEB_WORK}/Library/MobileSubstrate/DynamicLibraries/IMBridgeIM.dylib"
-chmod 0644 "${DEB_WORK}/Library/MobileSubstrate/DynamicLibraries/IMBridgeIM.plist"
-chmod 0755 "${DEB_WORK}/Library/MobileSubstrate/DynamicLibraries/IMBridgeSpringBoard.dylib"
-chmod 0644 "${DEB_WORK}/Library/MobileSubstrate/DynamicLibraries/IMBridgeSpringBoard.plist"
-chmod 0755 "${DEB_WORK}/System/Library/BulletinBoardPlugins/IMBridgeBulletin.bundle/IMBridgeBulletin"
-chmod 0644 "${DEB_WORK}/System/Library/BulletinBoardPlugins/IMBridgeBulletin.bundle/Info.plist"
-chmod 0644 "${DEB_WORK}/Library/LaunchDaemons/com.local.imbridged.plist"
+chmod 0755 "${DEB_WORK}/usr/local/bin/${DAEMON_NAME}"
+chmod 0755 "${DEB_WORK}/Library/MobileSubstrate/DynamicLibraries/${TWEAK_ID}.dylib"
+chmod 0644 "${DEB_WORK}/Library/MobileSubstrate/DynamicLibraries/${TWEAK_ID}.plist"
+chmod 0644 "${DEB_WORK}/Library/LaunchDaemons/${DAEMON_LABEL}.plist"
+chmod 0644 "${DEB_WORK}${RUNTIME_DIR}/fonts/latinmodern-math.otf"
+chmod 0644 "${DEB_WORK}${RUNTIME_DIR}/fonts/latinmodern-math.plist"
 
 INSTALLED_SIZE="$(du --exclude=DEBIAN -ks "${DEB_WORK}" | cut -f1)"
 cp -f "${STAGE_SRC}/control" "${DEB_WORK}/DEBIAN/control"
 echo "Installed-Size: ${INSTALLED_SIZE}" >> "${DEB_WORK}/DEBIAN/control"
 chmod 0644 "${DEB_WORK}/DEBIAN/control"
 
-cat > "${DEB_WORK}/DEBIAN/postinst" <<'EOF'
+cat > "${DEB_WORK}/DEBIAN/postinst" <<EOF
 #!/bin/sh
 set -e
-export PATH="/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
+export PATH="/usr/sbin:/usr/bin:/sbin:/bin:\$PATH"
 
 # Clean up legacy com.local.imagentbridge daemon, dylibs, and bundle before loading new components
 launchctl unload /Library/LaunchDaemons/com.local.messagebulletindaemon.plist 2>/dev/null || true
@@ -243,76 +291,87 @@ rm -f \
     /Library/MobileSubstrate/DynamicLibraries/ImagentMessage.plist
 rm -rf /System/Library/BulletinBoardPlugins/MessageBulletin.bundle
 
-mkdir -p /var/mobile/Library/IMBridge
-if [ ! -f /var/mobile/Library/IMBridge/state ] && [ -f /var/mobile/MessageBridge/.state ]; then
-    cp -f /var/mobile/MessageBridge/.state /var/mobile/Library/IMBridge/state 2>/dev/null || true
+mkdir -p ${RUNTIME_DIR}/fonts
+if [ ! -f ${RUNTIME_DIR}/state ] && [ -f /var/mobile/MessageBridge/.state ]; then
+    cp -f /var/mobile/MessageBridge/.state ${RUNTIME_DIR}/state 2>/dev/null || true
 fi
-if [ ! -f /var/mobile/Library/IMBridge/state ]; then
-    printf "0" > /var/mobile/Library/IMBridge/state
+if [ ! -f ${RUNTIME_DIR}/state ]; then
+    printf "0" > ${RUNTIME_DIR}/state
 fi
-if [ -f /var/mobile/Library/IMBridge/banner.plist ]; then
-    mv -f /var/mobile/Library/IMBridge/banner.plist /var/mobile/Library/IMBridge/banner.plist.bak 2>/dev/null || true
-fi
-rm -rf /var/mobile/MessageBridge
-
-if [ ! -f /var/mobile/Library/IMBridge/banner.json ]; then
-    cat > /var/mobile/Library/IMBridge/banner.json <<'JSON_EOF'
+AIR_RT_DIR="${RUNTIME_DIR}"
+EOF
+cat >> "${DEB_WORK}/DEBIAN/postinst" <<'POSTINST_FILES_EOF'
+if [ ! -f "${AIR_RT_DIR}/deepseek.json" ]; then
+    cat > "${AIR_RT_DIR}/deepseek.json" <<'DEEPSEEK_EOF'
 {
-  "banner": {
-    "top_offset_ratio": 0.9,
-    "show_title": false,
-    "font_size": 15.0
-  },
-  "apps": {
-    "com.apple.MobileSMS": {
-      "show_title": true
-    },
-    "com.apple.mobileslideshow": {
-      "font_size": 5
-    }
-  }
+  "llmUrl": "https://api.deepseek.com",
+  "llmApiKey": "",
+  "llmModel": "deepseek-flash"
 }
-JSON_EOF
+DEEPSEEK_EOF
 fi
+if [ ! -f "${AIR_RT_DIR}/test.md" ]; then
+    cat > "${AIR_RT_DIR}/test.md" <<'TESTMD_EOF'
+# 一元二次方程与混合测试
 
-chown -R mobile:mobile /var/mobile/Library/IMBridge 2>/dev/null || true
-chmod 0755 /var/mobile/Library/IMBridge 2>/dev/null || true
-chmod 0644 /var/mobile/Library/IMBridge/state /var/mobile/Library/IMBridge/banner.json 2>/dev/null || true
+根据**勾股定理**，有 $a^2+b^2=c^2$。当 $x=2$ 时，$y=x^2=4$。😊
+
+对于 $ax^2+bx+c=0$，其求根公式为：
+
+$$
+x=\frac{-b\pm\sqrt{b^2-4ac}}{2a}
+$$
+
+求和与积分：$\sum_{i=1}^{n}i=\frac{n(n+1)}{2}$，$\int_0^\infty e^{-x}\,dx=1$，$\lim_{x\to0}\frac{\sin x}{x}=1$。
+
+$$
+\begin{pmatrix}
+a & b \\
+c & d
+\end{pmatrix}
+$$
+
+> 价格防误判：今天花了 $5，明天预计花 $10，总价为 $100。
+> 代码防误判：行内 `$x^2$` 保持原文。
+
+```tex
+$E=mc^2$
+```
+TESTMD_EOF
+fi
+POSTINST_FILES_EOF
+cat >> "${DEB_WORK}/DEBIAN/postinst" <<EOF
+chown -R mobile:mobile ${RUNTIME_DIR} 2>/dev/null || true
+chmod 0755 ${RUNTIME_DIR} ${RUNTIME_DIR}/fonts 2>/dev/null || true
+chmod 0644 ${RUNTIME_DIR}/state ${RUNTIME_DIR}/test.md ${RUNTIME_DIR}/fonts/latinmodern-math.otf ${RUNTIME_DIR}/fonts/latinmodern-math.plist 2>/dev/null || true
+chmod 0600 ${RUNTIME_DIR}/deepseek.json 2>/dev/null || true
 chown root:wheel \
-    /Library/LaunchDaemons/com.local.imbridged.plist \
-    /usr/local/bin/imbridged \
-    /Library/MobileSubstrate/DynamicLibraries/IMBridgeIM.dylib \
-    /Library/MobileSubstrate/DynamicLibraries/IMBridgeIM.plist \
-    /Library/MobileSubstrate/DynamicLibraries/IMBridgeSpringBoard.dylib \
-    /Library/MobileSubstrate/DynamicLibraries/IMBridgeSpringBoard.plist 2>/dev/null || true
-chown -R root:wheel /System/Library/BulletinBoardPlugins/IMBridgeBulletin.bundle 2>/dev/null || true
+    /Library/LaunchDaemons/${DAEMON_LABEL}.plist \
+    /usr/local/bin/${DAEMON_NAME} \
+    /Library/MobileSubstrate/DynamicLibraries/${TWEAK_ID}.dylib \
+    /Library/MobileSubstrate/DynamicLibraries/${TWEAK_ID}.plist 2>/dev/null || true
 chmod 0644 \
-    /Library/LaunchDaemons/com.local.imbridged.plist \
-    /Library/MobileSubstrate/DynamicLibraries/IMBridgeIM.plist \
-    /Library/MobileSubstrate/DynamicLibraries/IMBridgeSpringBoard.plist \
-    /System/Library/BulletinBoardPlugins/IMBridgeBulletin.bundle/Info.plist 2>/dev/null || true
+    /Library/LaunchDaemons/${DAEMON_LABEL}.plist \
+    /Library/MobileSubstrate/DynamicLibraries/${TWEAK_ID}.plist 2>/dev/null || true
 chmod 0755 \
-    /usr/local/bin/imbridged \
-    /Library/MobileSubstrate/DynamicLibraries/IMBridgeIM.dylib \
-    /Library/MobileSubstrate/DynamicLibraries/IMBridgeSpringBoard.dylib \
-    /System/Library/BulletinBoardPlugins/IMBridgeBulletin.bundle \
-    /System/Library/BulletinBoardPlugins/IMBridgeBulletin.bundle/IMBridgeBulletin 2>/dev/null || true
-launchctl unload /Library/LaunchDaemons/com.local.imbridged.plist 2>/dev/null || true
-launchctl load -w /Library/LaunchDaemons/com.local.imbridged.plist 2>/dev/null || true
+    /usr/local/bin/${DAEMON_NAME} \
+    /Library/MobileSubstrate/DynamicLibraries/${TWEAK_ID}.dylib 2>/dev/null || true
+launchctl unload /Library/LaunchDaemons/${DAEMON_LABEL}.plist 2>/dev/null || true
+launchctl load -w /Library/LaunchDaemons/${DAEMON_LABEL}.plist 2>/dev/null || true
 killall -9 imagent 2>/dev/null || true
 killall -9 MobileSMS 2>/dev/null || true
-if [ -z "${CYDIA:-}" ]; then
+if [ -z "\${CYDIA:-}" ]; then
     killall -9 SpringBoard 2>/dev/null || true
 fi
 exit 0
 EOF
 chmod 0755 "${DEB_WORK}/DEBIAN/postinst"
 
-cat > "${DEB_WORK}/DEBIAN/prerm" <<'EOF'
+cat > "${DEB_WORK}/DEBIAN/prerm" <<EOF
 #!/bin/sh
 set -e
-export PATH="/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
-launchctl unload /Library/LaunchDaemons/com.local.imbridged.plist 2>/dev/null || true
+export PATH="/usr/sbin:/usr/bin:/sbin:/bin:\$PATH"
+launchctl unload /Library/LaunchDaemons/${DAEMON_LABEL}.plist 2>/dev/null || true
 exit 0
 EOF
 chmod 0755 "${DEB_WORK}/DEBIAN/prerm"
@@ -333,4 +392,5 @@ fi
 echo "==> Built DEB: ${DEB_PATH}"
 
 cp -f "${REPO_ROOT}/scripts/install-ipa-deb.ts" "${OUT_DIR}/install-ipa-deb.ts"
+cp -f "${REPO_ROOT}/scripts/uninstall-ipa-deb.ts" "${OUT_DIR}/uninstall-ipa-deb.ts"
 echo "==> Copied USB installer: ${OUT_DIR}/install-ipa-deb.ts"

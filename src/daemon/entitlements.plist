@@ -4,7 +4,5 @@
 <dict>
   <key>com.apple.private.security.no-container</key>
   <true/>
-  <key>com.apple.springboard.openurlinbackground</key>
-  <true/>
 </dict>
 </plist>

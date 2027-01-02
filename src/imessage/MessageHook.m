@@ -15,26 +15,25 @@
 #include <time.h>
 
 #include "message_core.h"
-#include "richtext_core.h"
+#import "../ConfigChannel.h"
+#import "../richtext/AirRichTextRenderer.h"
+#import "../richtext/AirTextKitHooks.h"
 
-static const char *kNotifyToggle = "com.local.imbridge.toggle";
-static const char *kNotifyStart  = "com.local.imbridge.start";
-static const char *kNotifyStop   = "com.local.imbridge.stop";
-
-static BOOL gBridgeEnabled = NO;
-static int gToggleToken = NOTIFY_TOKEN_INVALID;
-static int gToggleWatchToken = NOTIFY_TOKEN_INVALID;
-static int gStartWatchToken = NOTIFY_TOKEN_INVALID;
-static int gStopWatchToken = NOTIFY_TOKEN_INVALID;
-static int gDownlinkListenFd = -1;
-
+#import "Hooks.h"
+static const char *kNotifyState = APP_NOTIFY_PREFIX ".state";
+static const char *kNotifyDeepSeekInit = APP_NOTIFY_PREFIX ".deepseek.init";
+static int gStateToken = NOTIFY_TOKEN_INVALID;
+static int gStateWatch = NOTIFY_TOKEN_INVALID;
+static int gDeepSeekInitWatch = NOTIFY_TOKEN_INVALID;
 static __weak id gActiveSession = nil;
-static unsigned char gLastChatStyle = 45; /* '-' for 1-on-1 iMessage */
+static pthread_mutex_t gDeepSeekInitLock = PTHREAD_MUTEX_INITIALIZER;
+static BOOL gDeepSeekInitInFlight = NO;
+static BOOL gDeepSeekInitCompleted = NO;
 
-static void MsgHookLog(NSString *msg) {
+void MsgHookLog(NSString *msg) {
     if (!msg) return;
     const char *dir = imb_get_bridge_dir();
-    NSString *logPath = [NSString stringWithFormat:@"%s/imbridged.log", dir];
+    NSString *logPath = [NSString stringWithFormat:@"%s/" APP_DAEMON_NAME ".log", dir];
     FILE *fp = fopen([logPath UTF8String], "a");
     if (!fp) return;
     time_t now = time(NULL);
@@ -43,39 +42,18 @@ static void MsgHookLog(NSString *msg) {
     char ts[32];
     strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &tmBuf);
     NSString *proc = [[NSProcessInfo processInfo] processName] ?: @"unknown";
-    fprintf(fp, "%s [imbridge:MessageHook:%s] %s\n", ts, [proc UTF8String], [msg UTF8String] ?: "");
+    fprintf(fp, "%s [airimessage7:MessageHook:%s] %s\n", ts, [proc UTF8String], [msg UTF8String] ?: "");
     fclose(fp);
 }
 
-static void RefreshBridgeStateFromDiskAndNotify(void) {
-    BOOL enabled = (imb_read_bridge_state_from_dir(NULL) != 0);
-    if (!enabled && gToggleToken != NOTIFY_TOKEN_INVALID) {
-        uint64_t val = 0;
-        if (notify_get_state(gToggleToken, &val) == NOTIFY_STATUS_OK && val != 0) {
-            enabled = YES;
-        }
-    }
-    gBridgeEnabled = enabled;
+BOOL IsBridgeEnabledNow(void) {
+    uint64_t state = 0;
+    if (gStateToken != NOTIFY_TOKEN_INVALID && notify_get_state(gStateToken, &state) == NOTIFY_STATUS_OK && state)
+        return YES;
+    return imb_read_bridge_state_from_dir(NULL) != 0;
 }
 
-static BOOL IsBridgeEnabledNow(void) {
-    int disk = imb_read_bridge_state_from_dir(NULL);
-    if (disk != 0) {
-        gBridgeEnabled = YES;
-    } else if (gToggleToken != NOTIFY_TOKEN_INVALID) {
-        uint64_t val = 0;
-        if (notify_get_state(gToggleToken, &val) == NOTIFY_STATUS_OK) {
-            gBridgeEnabled = (val != 0);
-        } else {
-            gBridgeEnabled = NO;
-        }
-    } else {
-        gBridgeEnabled = NO;
-    }
-    return gBridgeEnabled;
-}
-
-@interface NSObject (IMBridgePrivate)
+@interface NSObject (AirImessage7Private)
 - (NSString *)serviceName;
 - (id)service;
 - (NSString *)name;
@@ -127,6 +105,14 @@ static BOOL IsBridgeEnabledNow(void) {
 - (void)createSessionIfNecessary;
 - (void)activateAccount:(NSString *)accountID;
 + (id)sharedAccountController;
+- (NSArray *)fileTransferGUIDs;
+- (id)transferForGUID:(NSString *)guid;
+- (void)endTransfer:(NSString *)guid;
+- (NSString *)localPath;
+- (NSURL *)localURL;
+- (NSString *)filename;
+- (NSString *)mimeType;
+- (void)setTransferState:(NSInteger)state;
 @end
 
 static BOOL IsIMessageServiceObject(id obj) {
@@ -556,10 +542,44 @@ static BOOL IsIDSServiceIMessage(id service) {
     return IsIMessageServiceObject(service);
 }
 
+static void MaybePostDeepSeekInitFromRecipientObj(id recipientObj) {
+    if (!gIsMobileSMS || !IsBridgeEnabledNow() || !recipientObj) return;
+    NSString *ident = nil;
+    if ([recipientObj isKindOfClass:[NSString class]]) {
+        ident = (NSString *)recipientObj;
+    } else if ([recipientObj respondsToSelector:@selector(ID)]) {
+        id raw = [recipientObj ID];
+        if ([raw isKindOfClass:[NSString class]]) ident = (NSString *)raw;
+    } else if ([recipientObj respondsToSelector:@selector(chatIdentifier)]) {
+        id raw = [recipientObj chatIdentifier];
+        if ([raw isKindOfClass:[NSString class]]) ident = (NSString *)raw;
+    }
+    if (!ident.length) return;
+    if (!imb_is_deepseek_account(ident.UTF8String, '-')) return;
+    if (imb_has_deepseek_init_sent(NULL)) return;
+    static time_t sLastPost = 0;
+    time_t now = time(NULL);
+    if (now - sLastPost < 2) return;
+    sLastPost = now;
+    notify_post(kNotifyDeepSeekInit);
+}
+
+static void MaybePostDeepSeekInitFromRecipients(id recipients) {
+    if (!gIsMobileSMS || !IsBridgeEnabledNow() || !recipients) return;
+    if ([recipients conformsToProtocol:@protocol(NSFastEnumeration)]) {
+        for (id r in recipients) {
+            MaybePostDeepSeekInitFromRecipientObj(r);
+        }
+    } else {
+        MaybePostDeepSeekInitFromRecipientObj(recipients);
+    }
+}
+
 static BOOL HandleIDSPluralStatusQuery(id destinations, id service, id queue, id completionBlock) {
     if (!IsBridgeEnabledNow() || !IsIDSServiceIMessage(service)) {
         return NO;
     }
+    MaybePostDeepSeekInitFromRecipients(destinations);
     NSMutableDictionary *statusDict = [NSMutableDictionary dictionary];
     if ([destinations conformsToProtocol:@protocol(NSFastEnumeration)]) {
         for (id dest in destinations) {
@@ -579,10 +599,10 @@ static BOOL HandleIDSPluralStatusQuery(id destinations, id service, id queue, id
 }
 
 static BOOL HandleIDSSingularStatusQuery(id destination, id service, id queue, id completionBlock) {
-    (void)destination;
     if (!IsBridgeEnabledNow() || !IsIDSServiceIMessage(service)) {
         return NO;
     }
+    MaybePostDeepSeekInitFromRecipientObj(destination);
     if (completionBlock) {
         void (^cb)(long long) = [completionBlock copy];
         dispatch_queue_t q = queue ? (dispatch_queue_t)queue : dispatch_get_main_queue();
@@ -696,25 +716,37 @@ static id ResolveIMessageServiceFallback(void) {
 }
 
 static BOOL hook_CKConversation_canSendToRecipients(id self, SEL _cmd, id recipients, id attachments, BOOL alert) {
-    if (IsBridgeEnabledNow()) return YES;
+    if (IsBridgeEnabledNow()) {
+        MaybePostDeepSeekInitFromRecipients(recipients);
+        return YES;
+    }
     return orig_CKConversation_canSendToRecipients
         ? orig_CKConversation_canSendToRecipients(self, _cmd, recipients, attachments, alert) : NO;
 }
 
 static BOOL hook_CKConversation_canSendToRecipientsUnable(id self, SEL _cmd, id recipients, id attachments, BOOL alert) {
-    if (IsBridgeEnabledNow()) return YES;
+    if (IsBridgeEnabledNow()) {
+        MaybePostDeepSeekInitFromRecipients(recipients);
+        return YES;
+    }
     return orig_CKConversation_canSendToRecipientsUnable
         ? orig_CKConversation_canSendToRecipientsUnable(self, _cmd, recipients, attachments, alert) : NO;
 }
 
 static BOOL hook_CKConversation_iMsgCanSendToRecipients(id self, SEL _cmd, id recipients, id attachments, BOOL alert) {
-    if (IsBridgeEnabledNow()) return YES;
+    if (IsBridgeEnabledNow()) {
+        MaybePostDeepSeekInitFromRecipients(recipients);
+        return YES;
+    }
     return orig_CKConversation_iMsgCanSendToRecipients
         ? orig_CKConversation_iMsgCanSendToRecipients(self, _cmd, recipients, attachments, alert) : NO;
 }
 
 static BOOL hook_CKConversation_canSendToRecipientsMadrid(id self, SEL _cmd, id recipients, id attachments, BOOL alert, BOOL isMadrid) {
-    if (IsBridgeEnabledNow()) return YES;
+    if (IsBridgeEnabledNow()) {
+        MaybePostDeepSeekInitFromRecipients(recipients);
+        return YES;
+    }
     return orig_CKConversation_canSendToRecipientsMadrid
         ? orig_CKConversation_canSendToRecipientsMadrid(self, _cmd, recipients, attachments, alert, isMadrid) : NO;
 }
@@ -826,8 +858,6 @@ static BOOL hook_CKMessageEntryView_privShouldDisableSendButton(id self, SEL _cm
 
 static BOOL (*orig_IMChat_canSendMessage)(id, SEL, id) = NULL;
 static BOOL (*orig_IMChat_canSendTransfer)(id, SEL, id) = NULL;
-static void (*orig_IMChat_sendMessage)(id, SEL, id) = NULL;
-
 static BOOL hook_IMChat_canSendMessage(id self, SEL _cmd, id message) {
     if (IsBridgeEnabledNow()) return YES;
     return orig_IMChat_canSendMessage ? orig_IMChat_canSendMessage(self, _cmd, message) : NO;
@@ -838,411 +868,8 @@ static BOOL hook_IMChat_canSendTransfer(id self, SEL _cmd, id transfer) {
     return orig_IMChat_canSendTransfer ? orig_IMChat_canSendTransfer(self, _cmd, transfer) : NO;
 }
 
-static NSString *ExtractChatIdentifier(id chat);
-static NSString *ExtractMessageText(id message);
-static NSString *ExtractMessageGuid(id message);
+/* Stage 1C rich text & vector math rendering is modularized under src/richtext/ */
 
-static void hook_IMChat_sendMessage(id self, SEL _cmd, id message) {
-    if (gIsMobileSMS && IsBridgeEnabledNow()) {
-        NSString *chatIdent = ExtractChatIdentifier(self);
-        NSString *msgGuid = ExtractMessageGuid(message);
-        NSString *msgText = ExtractMessageText(message);
-        MsgHookLog([NSString stringWithFormat:@"[MobileSMS] IMChat sendMessage: chat=%@ guid=%@ text_len=%lu",
-                    chatIdent ?: @"", msgGuid ?: @"", (unsigned long)msgText.length]);
-    }
-    if (orig_IMChat_sendMessage) {
-        orig_IMChat_sendMessage(self, _cmd, message);
-    }
-}
-
-/* ==================== Stage 1C: Markdown & Lightweight HTML Bubble Rendering ==================== */
-
-static NSString *const kIMBridgeRenderedAttrKey = @"IMBridgeRichTextRendered";
-
-static NSCache *GetRichTextCache(void) {
-    static NSCache *cache = nil;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        cache = [[NSCache alloc] init];
-        cache.countLimit = 256;
-    });
-    return cache;
-}
-
-static NSUInteger UTF16LengthForUTF8Prefix(const char *utf8, size_t byteLen) {
-    if (!utf8 || byteLen == 0) return 0;
-    NSString *prefix = [[NSString alloc] initWithBytes:utf8 length:byteLen encoding:NSUTF8StringEncoding];
-    if (prefix) return prefix.length;
-    /* Fallback count UTF-8 leading bytes if ever non-boundary */
-    NSUInteger count = 0;
-    for (size_t i = 0; i < byteLen; i++) {
-        if (((unsigned char)utf8[i] & 0xC0) != 0x80) count++;
-    }
-    return count;
-}
-
-static BOOL IsLightForegroundColor(UIColor *color, BOOL fallbackLight) {
-    if (!color) return fallbackLight;
-    CGFloat r = 0, g = 0, b = 0, a = 1;
-    if ([color getRed:&r green:&g blue:&b alpha:&a]) {
-        CGFloat lum = 0.299f * r + 0.587f * g + 0.114f * b;
-        return lum > 0.65f;
-    }
-    CGFloat w = 0;
-    if ([color getWhite:&w alpha:&a]) {
-        return w > 0.65f;
-    }
-    return fallbackLight;
-}
-
-static UIFont *DeriveStyledFont(UIFont *baseFont, CGFloat scale, BOOL bold, BOOL italic) {
-    CGFloat sz = (baseFont && baseFont.pointSize > 0.0f) ? (baseFont.pointSize * scale) : (16.0f * scale);
-    if (bold && italic) {
-        UIFontDescriptor *desc = [baseFont.fontDescriptor fontDescriptorWithSymbolicTraits:(UIFontDescriptorTraitBold | UIFontDescriptorTraitItalic)];
-        if (desc) {
-            UIFont *f = [UIFont fontWithDescriptor:desc size:sz];
-            if (f) return f;
-        }
-        return [UIFont boldSystemFontOfSize:sz];
-    }
-    if (bold) {
-        return [UIFont boldSystemFontOfSize:sz];
-    }
-    if (italic) {
-        UIFont *f = [UIFont italicSystemFontOfSize:sz];
-        if (f) return f;
-    }
-    return [UIFont systemFontOfSize:sz];
-}
-
-static NSAttributedString *RenderMarkdownAttributed(const char *rawUtf8, UIFont *baseFont, UIColor *baseColor, BOOL lightText) {
-    imb_md_doc_t doc;
-    if (!imb_md_parse(rawUtf8, &doc) || doc.block_count == 0) {
-        imb_md_doc_free(&doc);
-        return nil;
-    }
-
-    UIFont *bodyFont = baseFont ?: [UIFont systemFontOfSize:16.0f];
-    UIFont *boldFont = DeriveStyledFont(bodyFont, 1.0f, YES, NO);
-    UIFont *italicFont = DeriveStyledFont(bodyFont, 1.0f, NO, YES);
-    CGFloat monoSz = (bodyFont.pointSize > 13.5f) ? (bodyFont.pointSize - 1.5f) : 12.0f;
-    UIFont *monoFont = [UIFont fontWithName:@"Menlo-Regular" size:monoSz]
-        ?: ([UIFont fontWithName:@"Courier" size:monoSz] ?: bodyFont);
-
-    UIColor *fg = baseColor ?: (lightText ? [UIColor whiteColor] : [UIColor darkTextColor]);
-    UIColor *codeBg = lightText
-        ? [UIColor colorWithWhite:1.0f alpha:0.18f]
-        : [UIColor colorWithWhite:0.0f alpha:0.08f];
-    UIColor *quoteColor = lightText
-        ? [UIColor colorWithWhite:1.0f alpha:0.86f]
-        : [UIColor colorWithWhite:0.25f alpha:1.0f];
-    UIColor *linkColor = lightText
-        ? [UIColor colorWithRed:0.85f green:0.96f blue:1.0f alpha:1.0f]
-        : [UIColor colorWithRed:0.0f green:0.478f blue:1.0f alpha:1.0f];
-
-    NSMutableAttributedString *out = [[NSMutableAttributedString alloc] init];
-    for (size_t i = 0; i < doc.block_count; i++) {
-        const imb_md_block_t *blk = &doc.blocks[i];
-        if (i > 0) {
-            [out appendAttributedString:[[NSAttributedString alloc] initWithString:@"\n"
-                                                                        attributes:@{ NSFontAttributeName: bodyFont,
-                                                                                      NSForegroundColorAttributeName: fg }]];
-        }
-
-        NSUInteger blockStart = out.length;
-        UIFont *blkFont = bodyFont;
-        UIColor *blkColor = fg;
-        NSMutableParagraphStyle *pStyle = [[NSMutableParagraphStyle alloc] init];
-        pStyle.lineBreakMode = NSLineBreakByWordWrapping;
-
-        if (blk->type == IMB_MD_BLOCK_HEADING) {
-            CGFloat scale = (blk->level == 1) ? 1.30f : ((blk->level == 2) ? 1.18f : 1.08f);
-            blkFont = DeriveStyledFont(bodyFont, scale, YES, NO);
-            pStyle.paragraphSpacing = 4.0f;
-        } else if (blk->type == IMB_MD_BLOCK_CODE) {
-            blkFont = monoFont;
-            pStyle.firstLineHeadIndent = 6.0f;
-            pStyle.headIndent = 6.0f;
-            pStyle.paragraphSpacing = 4.0f;
-        } else if (blk->type == IMB_MD_BLOCK_QUOTE) {
-            blkFont = italicFont;
-            blkColor = quoteColor;
-            pStyle.firstLineHeadIndent = 12.0f;
-            pStyle.headIndent = 12.0f;
-            pStyle.paragraphSpacing = 4.0f;
-        } else if (blk->type == IMB_MD_BLOCK_LIST_ITEM) {
-            pStyle.firstLineHeadIndent = 4.0f;
-            pStyle.headIndent = 16.0f;
-            pStyle.paragraphSpacing = 3.0f;
-            [out appendAttributedString:[[NSAttributedString alloc] initWithString:@"• "
-                                                                        attributes:@{ NSFontAttributeName: boldFont,
-                                                                                      NSForegroundColorAttributeName: fg }]];
-        }
-
-        NSUInteger textStart = out.length;
-        NSString *blkText = (blk->text && blk->text_len > 0)
-            ? [[NSString alloc] initWithBytes:blk->text length:blk->text_len encoding:NSUTF8StringEncoding]
-            : @"";
-        if (!blkText) blkText = @"";
-
-        NSMutableDictionary *baseAttrs = [@{
-            NSFontAttributeName: blkFont,
-            NSForegroundColorAttributeName: blkColor
-        } mutableCopy];
-        if (blk->type == IMB_MD_BLOCK_CODE) {
-            baseAttrs[NSBackgroundColorAttributeName] = codeBg;
-        }
-        [out appendAttributedString:[[NSAttributedString alloc] initWithString:blkText attributes:baseAttrs]];
-
-        for (size_t s = 0; s < blk->span_count; s++) {
-            const imb_md_span_t *sp = &blk->spans[s];
-            if (!blk->text || sp->offset + sp->length > blk->text_len) continue;
-            NSUInteger uStart = UTF16LengthForUTF8Prefix(blk->text, sp->offset);
-            NSUInteger uEnd = UTF16LengthForUTF8Prefix(blk->text, sp->offset + sp->length);
-            if (uEnd <= uStart || textStart + uEnd > out.length) continue;
-            NSRange rng = NSMakeRange(textStart + uStart, uEnd - uStart);
-
-            if (sp->style & IMB_MD_STYLE_CODE) {
-                [out addAttribute:NSFontAttributeName value:monoFont range:rng];
-                [out addAttribute:NSBackgroundColorAttributeName value:codeBg range:rng];
-            } else if ((sp->style & IMB_MD_STYLE_BOLD) && (sp->style & IMB_MD_STYLE_ITALIC)) {
-                [out addAttribute:NSFontAttributeName value:DeriveStyledFont(bodyFont, 1.0f, YES, YES) range:rng];
-            } else if (sp->style & IMB_MD_STYLE_BOLD) {
-                [out addAttribute:NSFontAttributeName value:boldFont range:rng];
-            } else if (sp->style & IMB_MD_STYLE_ITALIC) {
-                [out addAttribute:NSFontAttributeName value:italicFont range:rng];
-            }
-            if ((sp->style & IMB_MD_STYLE_LINK) && sp->url) {
-                NSString *urlStr = [NSString stringWithUTF8String:sp->url];
-                NSURL *url = urlStr ? [NSURL URLWithString:urlStr] : nil;
-                [out addAttribute:NSForegroundColorAttributeName value:linkColor range:rng];
-                [out addAttribute:NSUnderlineStyleAttributeName value:@(NSUnderlineStyleSingle) range:rng];
-                if (url) {
-                    [out addAttribute:NSLinkAttributeName value:url range:rng];
-                }
-            }
-        }
-
-        NSRange blockRng = NSMakeRange(blockStart, out.length - blockStart);
-        if (blockRng.length > 0) {
-            [out addAttribute:NSParagraphStyleAttributeName value:pStyle range:blockRng];
-        }
-    }
-
-    imb_md_doc_free(&doc);
-    return out;
-}
-
-static NSAttributedString *RenderHTMLAttributed(const char *rawUtf8, UIFont *baseFont, UIColor *baseColor, BOOL lightText) {
-    if (![NSThread isMainThread]) return nil;
-    size_t rawLen = strlen(rawUtf8);
-    size_t cap = rawLen * 4 + 256;
-    char *sanBuf = (char *)malloc(cap);
-    if (!sanBuf) return nil;
-    int sanLen = imb_richtext_sanitize_html(rawUtf8, sanBuf, cap);
-    if (sanLen <= 0) {
-        free(sanBuf);
-        return nil;
-    }
-    NSData *htmlData = [NSData dataWithBytes:sanBuf length:(NSUInteger)sanLen];
-    free(sanBuf);
-    if (!htmlData) return nil;
-
-    NSError *err = nil;
-    NSAttributedString *parsed = [[NSAttributedString alloc]
-        initWithData:htmlData
-             options:@{
-                 NSDocumentTypeDocumentAttribute: NSHTMLTextDocumentType,
-                 NSCharacterEncodingDocumentAttribute: @(NSUTF8StringEncoding)
-             }
-  documentAttributes:NULL
-               error:&err];
-    if (!parsed || parsed.length == 0) {
-        return nil;
-    }
-
-    NSMutableAttributedString *mut = [[NSMutableAttributedString alloc] initWithAttributedString:parsed];
-    while (mut.length > 0 && [[mut.string substringFromIndex:mut.length - 1] isEqualToString:@"\n"]) {
-        [mut deleteCharactersInRange:NSMakeRange(mut.length - 1, 1)];
-    }
-    if (mut.length == 0) return nil;
-
-    UIFont *bodyFont = baseFont ?: [UIFont systemFontOfSize:16.0f];
-    UIColor *fg = baseColor ?: (lightText ? [UIColor whiteColor] : [UIColor darkTextColor]);
-    UIColor *linkColor = lightText
-        ? [UIColor colorWithRed:0.85f green:0.96f blue:1.0f alpha:1.0f]
-        : [UIColor colorWithRed:0.0f green:0.478f blue:1.0f alpha:1.0f];
-
-    NSRange full = NSMakeRange(0, mut.length);
-    [mut enumerateAttributesInRange:full options:0 usingBlock:^(NSDictionary *attrs, NSRange range, BOOL *stop) {
-        (void)stop;
-        id fObj = attrs[NSFontAttributeName];
-        if ([fObj isKindOfClass:[UIFont class]]) {
-            UIFont *f = (UIFont *)fObj;
-            UIFontDescriptorSymbolicTraits traits = f.fontDescriptor.symbolicTraits;
-            BOOL isBold = (traits & UIFontDescriptorTraitBold) != 0;
-            BOOL isItalic = (traits & UIFontDescriptorTraitItalic) != 0;
-            BOOL isMono = (traits & UIFontDescriptorTraitMonoSpace) != 0 ||
-                          ([f.fontName rangeOfString:@"Courier" options:NSCaseInsensitiveSearch].location != NSNotFound) ||
-                          ([f.fontName rangeOfString:@"Menlo" options:NSCaseInsensitiveSearch].location != NSNotFound);
-            CGFloat scale = (f.pointSize > 14.0f) ? (f.pointSize / 12.0f) : 1.0f;
-            if (scale > 1.5f) scale = 1.5f;
-            UIFont *mappedFont = isMono
-                ? ([UIFont fontWithName:@"Menlo-Regular" size:MAX(12.0f, bodyFont.pointSize - 1.5f)] ?: bodyFont)
-                : DeriveStyledFont(bodyFont, scale, isBold, isItalic);
-            [mut addAttribute:NSFontAttributeName value:mappedFont range:range];
-        } else {
-            [mut addAttribute:NSFontAttributeName value:bodyFont range:range];
-        }
-
-        if (attrs[NSLinkAttributeName]) {
-            [mut addAttribute:NSForegroundColorAttributeName value:linkColor range:range];
-        } else {
-            UIColor *c = attrs[NSForegroundColorAttributeName];
-            CGFloat r = 0, g = 0, b = 0, a = 1;
-            BOOL isDefaultBlack = (!c) || ([c getRed:&r green:&g blue:&b alpha:&a] && r < 0.05f && g < 0.05f && b < 0.05f);
-            if (isDefaultBlack) {
-                [mut addAttribute:NSForegroundColorAttributeName value:fg range:range];
-            }
-        }
-    }];
-    return mut;
-}
-
-static NSAttributedString *RenderRichTextAttributedString(NSAttributedString *input, BOOL fallbackOutgoing) {
-    if (!IsBridgeEnabledNow() || !gIsMobileSMS || ![input isKindOfClass:[NSAttributedString class]] || input.length == 0) {
-        return input;
-    }
-    if ([input attribute:kIMBridgeRenderedAttrKey atIndex:0 effectiveRange:NULL]) {
-        return input;
-    }
-    NSString *rawText = input.string;
-    if (!rawText || rawText.length == 0) {
-        return input;
-    }
-    const char *rawUtf8 = [rawText UTF8String];
-    if (!rawUtf8) return input;
-
-    imb_richtext_kind_t kind = imb_richtext_detect_kind(rawUtf8);
-    if (kind == IMB_RICHTEXT_PLAIN) {
-        return input;
-    }
-
-    UIFont *baseFont = [input attribute:NSFontAttributeName atIndex:0 effectiveRange:NULL];
-    if (![baseFont isKindOfClass:[UIFont class]]) {
-        baseFont = [UIFont systemFontOfSize:16.0f];
-    }
-    UIColor *baseColor = [input attribute:NSForegroundColorAttributeName atIndex:0 effectiveRange:NULL];
-    if (![baseColor isKindOfClass:[UIColor class]]) {
-        baseColor = nil;
-    }
-    BOOL lightText = IsLightForegroundColor(baseColor, fallbackOutgoing);
-
-    NSString *cacheKey = [NSString stringWithFormat:@"%d|%d|%.1f|%@",
-                          (int)kind, (int)lightText, (double)baseFont.pointSize, rawText];
-    NSAttributedString *cached = [GetRichTextCache() objectForKey:cacheKey];
-    if (cached) {
-        return cached;
-    }
-
-    NSAttributedString *rendered = (kind == IMB_RICHTEXT_HTML)
-        ? RenderHTMLAttributed(rawUtf8, baseFont, baseColor, lightText)
-        : RenderMarkdownAttributed(rawUtf8, baseFont, baseColor, lightText);
-
-    if (!rendered || rendered.length == 0) {
-        return input;
-    }
-
-    NSMutableAttributedString *tagged = [[NSMutableAttributedString alloc] initWithAttributedString:rendered];
-    [tagged addAttribute:kIMBridgeRenderedAttrKey value:@YES range:NSMakeRange(0, tagged.length)];
-    NSAttributedString *finalCopy = [tagged copy];
-    [GetRichTextCache() setObject:finalCopy forKey:cacheKey];
-    return finalCopy;
-}
-
-static BOOL IsBalloonViewOutgoing(id view) {
-    for (id cur = view; cur != nil; cur = ([cur isKindOfClass:[UIView class]] ? [(UIView *)cur superview] : nil)) {
-        SEL oriSel = @selector(orientation);
-        if ([cur respondsToSelector:oriSel]) {
-            return ((BOOL (*)(id, SEL))[cur methodForSelector:oriSel])(cur, oriSel);
-        }
-    }
-    return NO;
-}
-
-static BOOL AttributedStringHasLink(NSAttributedString *attr) {
-    if (![attr isKindOfClass:[NSAttributedString class]] || attr.length == 0) return NO;
-    __block BOOL found = NO;
-    [attr enumerateAttribute:NSLinkAttributeName inRange:NSMakeRange(0, attr.length) options:0 usingBlock:^(id val, NSRange r, BOOL *stop) {
-        (void)r;
-        if (val) {
-            found = YES;
-            *stop = YES;
-        }
-    }];
-    return found;
-}
-
-static void (*orig_CKTextBalloonView_setAttributedText)(id, SEL, id) = NULL;
-static void (*orig_CKTextBalloonView_prepareForDisplay)(id, SEL) = NULL;
-static CGSize (*orig_CKTextBalloonView_sizeThatFitsInsets)(id, SEL, CGSize, UIEdgeInsets *) = NULL;
-
-static void (*orig_CKBalloonTextView_setAttributedText)(id, SEL, id) = NULL;
-static CGSize (*orig_CKBalloonTextView_sizeThatFitsInsetsSingle)(id, SEL, CGSize, UIEdgeInsets *, signed char *) = NULL;
-
-static void hook_CKTextBalloonView_setAttributedText(id self, SEL _cmd, id attributedText) {
-    NSAttributedString *rendered = RenderRichTextAttributedString((NSAttributedString *)attributedText, IsBalloonViewOutgoing(self));
-    if (AttributedStringHasLink(rendered)) {
-        SEL linkSel = NSSelectorFromString(@"setContainsHyperlink:");
-        if ([self respondsToSelector:linkSel]) {
-            ((void (*)(id, SEL, BOOL))[self methodForSelector:linkSel])(self, linkSel, YES);
-        }
-    }
-    if (orig_CKTextBalloonView_setAttributedText) {
-        orig_CKTextBalloonView_setAttributedText(self, _cmd, rendered);
-    }
-}
-
-static void EnsureTextBalloonViewRendered(id balloon) {
-    SEL getSel = @selector(attributedText);
-    SEL setSel = @selector(setAttributedText:);
-    if (![balloon respondsToSelector:getSel] || ![balloon respondsToSelector:setSel]) return;
-    NSAttributedString *cur = ((id (*)(id, SEL))[balloon methodForSelector:getSel])(balloon, getSel);
-    if ([cur isKindOfClass:[NSAttributedString class]] && ![cur attribute:kIMBridgeRenderedAttrKey atIndex:0 effectiveRange:NULL]) {
-        NSAttributedString *rendered = RenderRichTextAttributedString(cur, IsBalloonViewOutgoing(balloon));
-        if (rendered && rendered != cur) {
-            ((void (*)(id, SEL, id))[balloon methodForSelector:setSel])(balloon, setSel, rendered);
-        }
-    }
-}
-
-static void hook_CKTextBalloonView_prepareForDisplay(id self, SEL _cmd) {
-    EnsureTextBalloonViewRendered(self);
-    if (orig_CKTextBalloonView_prepareForDisplay) {
-        orig_CKTextBalloonView_prepareForDisplay(self, _cmd);
-    }
-}
-
-static CGSize hook_CKTextBalloonView_sizeThatFitsInsets(id self, SEL _cmd, CGSize size, UIEdgeInsets *insets) {
-    EnsureTextBalloonViewRendered(self);
-    return orig_CKTextBalloonView_sizeThatFitsInsets
-        ? orig_CKTextBalloonView_sizeThatFitsInsets(self, _cmd, size, insets)
-        : CGSizeZero;
-}
-
-static void hook_CKBalloonTextView_setAttributedText(id self, SEL _cmd, id attributedText) {
-    NSAttributedString *rendered = RenderRichTextAttributedString((NSAttributedString *)attributedText, IsBalloonViewOutgoing(self));
-    if (orig_CKBalloonTextView_setAttributedText) {
-        orig_CKBalloonTextView_setAttributedText(self, _cmd, rendered);
-    }
-}
-
-static CGSize hook_CKBalloonTextView_sizeThatFitsInsetsSingle(id self, SEL _cmd, CGSize size, UIEdgeInsets *insets, signed char *isSingleLine) {
-    EnsureTextBalloonViewRendered(self);
-    return orig_CKBalloonTextView_sizeThatFitsInsetsSingle
-        ? orig_CKBalloonTextView_sizeThatFitsInsetsSingle(self, _cmd, size, insets, isSingleLine)
-        : CGSizeZero;
-}
 
 /* ==================== Stage 1B: Zero-Flash Setup/Location Wizard Suppression ==================== */
 
@@ -1683,57 +1310,399 @@ static NSString *ExtractMessageGuid(id message) {
         NSString *g = [message guid];
         if ([g isKindOfClass:[NSString class]] && g.length > 0) return g;
     }
-    return [[NSUUID UUID] UUIDString];
+    static char guidKey;
+    @synchronized (message) {
+        NSString *guid = objc_getAssociatedObject(message, &guidKey);
+        if (!guid) {
+            guid = [[NSUUID UUID] UUIDString];
+            objc_setAssociatedObject(message, &guidKey, guid, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        return guid;
+    }
 }
 
-static void SendUplinkAsync(NSString *recipient, NSString *text, NSString *guid) {
-    NSString *rCopy = [recipient copy] ?: @IMB_DEFAULT_BRIDGE_HANDLE;
-    NSString *tCopy = [text copy] ?: @"";
-    NSString *gCopy = [guid copy] ?: @"";
+static void InjectReply(id session, NSString *sender, NSString *text, unsigned char style);
+static void TriggerDeepSeekInitialMessageIfNeeded(id preferredSession);
 
-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        char jsonBuf[16384];
-        if (imb_build_uplink_json([rCopy UTF8String], [tCopy UTF8String], [gCopy UTF8String],
-                                  jsonBuf, sizeof(jsonBuf)) < 0) {
-            return;
-        }
-        uint16_t port = imb_get_daemon_port();
-        char httpBuf[18432];
-        int httpLen = imb_build_http_post("127.0.0.1", port, "/uplink", jsonBuf, httpBuf, sizeof(httpBuf));
-        if (httpLen <= 0) {
-            return;
-        }
+static dispatch_queue_t GetConfigCommandQueue(void) {
+    static dispatch_queue_t q;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ q = dispatch_queue_create("airimessage7.commands", DISPATCH_QUEUE_SERIAL); });
+    return q;
+}
 
-        int fd = socket(AF_INET, SOCK_STREAM, 0);
-        if (fd < 0) {
-            return;
-        }
-        struct timeval tv;
-        tv.tv_sec = 2;
-        tv.tv_usec = 0;
-        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+static dispatch_queue_t GetDeepSeekCommandQueue(void) {
+    static dispatch_queue_t q;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ q = dispatch_queue_create("airimessage7.deepseek", DISPATCH_QUEUE_SERIAL); });
+    return q;
+}
 
-        struct sockaddr_in addr;
-        memset(&addr, 0, sizeof(addr));
-        addr.sin_family = AF_INET;
-        addr.sin_port = htons(port);
-        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-
-        if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
-            size_t totalSent = 0;
-            while (totalSent < (size_t)httpLen) {
-                ssize_t w = send(fd, httpBuf + totalSent, (size_t)httpLen - totalSent, 0);
-                if (w <= 0) break;
-                totalSent += (size_t)w;
-            }
-            char sink[256];
-            recv(fd, sink, sizeof(sink), 0);
-            MsgHookLog([NSString stringWithFormat:@"Uplink forwarded to 127.0.0.1:%u (%@)", port, tCopy]);
-        } else {
-            MsgHookLog([NSString stringWithFormat:@"Uplink connect failed 127.0.0.1:%u errno=%d", port, errno]);
+static NSString *SendConfigSocketRequest(NSDictionary *payload, int timeoutSec) {
+    if (!payload) return nil;
+    NSData *request = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
+    if (!request) return nil;
+    NSString *reply = nil;
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd >= 0) {
+        SetTimeoutsSeconds(fd, timeoutSec);
+        struct sockaddr_un address = {.sun_family = AF_UNIX, .sun_path = CONFIG_SOCKET};
+        if (!connect(fd, (struct sockaddr *)&address, sizeof(address)) && SendFrame(fd, request)) {
+            NSData *data = ReadFrame(fd);
+            if (data) reply = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
         }
         close(fd);
+    }
+    return reply;
+}
+
+static void MarkDeepSeekInitCompleted(void) {
+    (void)imb_mark_deepseek_init_sent(NULL);
+    pthread_mutex_lock(&gDeepSeekInitLock);
+    gDeepSeekInitCompleted = YES;
+    pthread_mutex_unlock(&gDeepSeekInitLock);
+}
+
+static NSArray *ExtractMessageTransferGUIDs(id message) {
+    if (!message) return @[];
+    NSMutableArray *guids = [NSMutableArray array];
+    NSMutableSet *seen = [NSMutableSet set];
+    @try {
+        if ([message respondsToSelector:@selector(fileTransferGUIDs)]) {
+            id rawGuids = [message fileTransferGUIDs];
+            if ([rawGuids isKindOfClass:[NSArray class]]) {
+                for (id g in (NSArray *)rawGuids) {
+                    if ([g isKindOfClass:[NSString class]] && [(NSString *)g length] > 0 && ![seen containsObject:g]) {
+                        [seen addObject:g];
+                        [guids addObject:g];
+                    }
+                }
+            }
+        }
+        if ([message respondsToSelector:@selector(body)]) {
+            id b = [message body];
+            if ([b isKindOfClass:[NSAttributedString class]] && [(NSAttributedString *)b length] > 0) {
+                NSAttributedString *attr = (NSAttributedString *)b;
+                [attr enumerateAttribute:@"__kIMFileTransferGUIDAttributeName"
+                                 inRange:NSMakeRange(0, attr.length)
+                                 options:0
+                              usingBlock:^(id val, NSRange range, BOOL *stop) {
+                    (void)range;
+                    (void)stop;
+                    if ([val isKindOfClass:[NSString class]] && [(NSString *)val length] > 0 && ![seen containsObject:val]) {
+                        [seen addObject:val];
+                        [guids addObject:val];
+                    }
+                }];
+            }
+        }
+    } @catch (NSException *ex) {
+        MsgHookLog([NSString stringWithFormat:@"[imagent] ExtractMessageTransferGUIDs exc=%@", ex.name ?: @""]);
+    }
+    return [guids copy];
+}
+
+static NSString *ExpandMobilePath(NSString *rawPath) {
+    if (![rawPath isKindOfClass:[NSString class]]) return nil;
+    NSString *trimmed = [rawPath stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (trimmed.length == 0) return nil;
+
+    if ([trimmed hasPrefix:@"file://"]) {
+        NSURL *url = [NSURL URLWithString:trimmed];
+        NSString *uPath = url.path;
+        if (uPath.length > 0) {
+            trimmed = uPath;
+        } else {
+            NSString *stripped = [trimmed substringFromIndex:7];
+            trimmed = [stripped stringByReplacingPercentEscapesUsingEncoding:NSUTF8StringEncoding] ?: stripped;
+        }
+    }
+
+    if ([trimmed isEqualToString:@"~"]) {
+        return @"/var/mobile";
+    }
+    if ([trimmed hasPrefix:@"~/"]) {
+        NSString *mobilePath = [@"/var/mobile/" stringByAppendingString:[trimmed substringFromIndex:2]];
+        if ([[NSFileManager defaultManager] fileExistsAtPath:mobilePath]) {
+            return [mobilePath stringByStandardizingPath];
+        }
+        NSString *tildeExpanded = [trimmed stringByExpandingTildeInPath];
+        if (tildeExpanded.length > 0 && [[NSFileManager defaultManager] fileExistsAtPath:tildeExpanded]) {
+            return [tildeExpanded stringByStandardizingPath];
+        }
+        return [mobilePath stringByStandardizingPath];
+    }
+    return [trimmed stringByStandardizingPath];
+}
+
+static BOOL FileHasImageMagicBytes(NSString *path) {
+    if (!path.length) return NO;
+    FILE *fp = fopen(path.fileSystemRepresentation, "rb");
+    if (!fp) return NO;
+    unsigned char hdr[12] = {0};
+    size_t n = fread(hdr, 1, sizeof(hdr), fp);
+    fclose(fp);
+    if (n < 4) return NO;
+    /* JPEG: FF D8 FF */
+    if (hdr[0] == 0xFF && hdr[1] == 0xD8 && hdr[2] == 0xFF) return YES;
+    /* PNG: 89 50 4E 47 */
+    if (hdr[0] == 0x89 && hdr[1] == 0x50 && hdr[2] == 0x4E && hdr[3] == 0x47) return YES;
+    /* GIF: GIF8 */
+    if (hdr[0] == 'G' && hdr[1] == 'I' && hdr[2] == 'F' && hdr[3] == '8') return YES;
+    /* BMP: BM */
+    if (hdr[0] == 'B' && hdr[1] == 'M') return YES;
+    /* TIFF: II*\0 or MM\0* */
+    if ((hdr[0] == 'I' && hdr[1] == 'I' && hdr[2] == 0x2A && hdr[3] == 0x00) ||
+        (hdr[0] == 'M' && hdr[1] == 'M' && hdr[2] == 0x00 && hdr[3] == 0x2A)) return YES;
+    /* WebP: RIFF....WEBP */
+    if (n >= 12 &&
+        hdr[0] == 'R' && hdr[1] == 'I' && hdr[2] == 'F' && hdr[3] == 'F' &&
+        hdr[8] == 'W' && hdr[9] == 'E' && hdr[10] == 'B' && hdr[11] == 'P') return YES;
+    return NO;
+}
+
+static NSString *SafeTransferKVCString(id transfer, NSString *key) {
+    if (!transfer || !key.length) return nil;
+    @try {
+        id v = [transfer valueForKey:key];
+        if ([v isKindOfClass:[NSString class]] && [(NSString *)v length] > 0) {
+            return (NSString *)v;
+        }
+        if ([v isKindOfClass:[NSURL class]]) {
+            NSString *p = [(NSURL *)v path];
+            if (p.length > 0) return p;
+        }
+    } @catch (NSException *ex) {
+        (void)ex;
+    }
+    return nil;
+}
+
+static BOOL IsLikelyImageTransferPath(NSString *path, id transfer) {
+    if (![path isKindOfClass:[NSString class]] || path.length == 0) return NO;
+    BOOL isDir = NO;
+    if (![[NSFileManager defaultManager] fileExistsAtPath:path isDirectory:&isDir] || isDir) {
+        return NO;
+    }
+    if (transfer && [transfer respondsToSelector:@selector(mimeType)]) {
+        id mime = [transfer mimeType];
+        if ([mime isKindOfClass:[NSString class]] &&
+            [[(NSString *)mime lowercaseString] hasPrefix:@"image/"]) {
+            return YES;
+        }
+    }
+    if (transfer && [transfer respondsToSelector:@selector(type)]) {
+        SEL typeSel = @selector(type);
+        id (*typeImp)(id, SEL) = (id (*)(id, SEL))[transfer methodForSelector:typeSel];
+        id uti = typeImp ? typeImp(transfer, typeSel) : nil;
+        if ([uti isKindOfClass:[NSString class]]) {
+            NSString *lowUti = [(NSString *)uti lowercaseString];
+            if ([lowUti rangeOfString:@"image"].location != NSNotFound ||
+                [lowUti rangeOfString:@"jpeg"].location != NSNotFound ||
+                [lowUti rangeOfString:@"png"].location != NSNotFound ||
+                [lowUti rangeOfString:@"gif"].location != NSNotFound ||
+                [lowUti rangeOfString:@"tiff"].location != NSNotFound ||
+                [lowUti rangeOfString:@"heic"].location != NSNotFound ||
+                [lowUti rangeOfString:@"webp"].location != NSNotFound) {
+                return YES;
+            }
+        }
+    }
+    NSString *ext = [[path pathExtension] lowercaseString];
+    static NSSet *sImageExts = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        sImageExts = [NSSet setWithObjects:@"jpg", @"jpeg", @"png", @"gif", @"bmp", @"tif", @"tiff", @"webp", @"heic", @"heif", nil];
+    });
+    if (ext.length > 0 && [sImageExts containsObject:ext]) {
+        return YES;
+    }
+    return FileHasImageMagicBytes(path);
+}
+
+static NSArray *ExtractMessageImagePaths(id message, NSArray **outTransferGUIDs) {
+    NSArray *guids = ExtractMessageTransferGUIDs(message);
+    if (outTransferGUIDs) {
+        *outTransferGUIDs = guids;
+    }
+    if (guids.count == 0) {
+        return @[];
+    }
+    NSMutableArray *paths = [NSMutableArray array];
+    NSMutableSet *seenPaths = [NSMutableSet set];
+    BOOL firstDiagLogged = NO;
+    BOOL firstHasLocalPath = NO;
+    BOOL firstHasLocalURL = NO;
+    BOOL firstHasFilename = NO;
+    BOOL firstExists = NO;
+
+    @try {
+        Class centerCls = objc_getClass("IMDFileTransferCenter");
+        id center = (centerCls && [centerCls respondsToSelector:@selector(sharedInstance)])
+            ? [centerCls performSelector:@selector(sharedInstance)]
+            : nil;
+        if (!center || ![center respondsToSelector:@selector(transferForGUID:)]) {
+            MsgHookLog([NSString stringWithFormat:@"[imagent] Transfer extract: guids=%lu paths=0 (no center)",
+                        (unsigned long)guids.count]);
+            return @[];
+        }
+        for (NSString *guid in guids) {
+            if (paths.count >= 4) break;
+            id transfer = [center transferForGUID:guid];
+            if (!transfer) continue;
+
+            NSMutableArray *candidates = [NSMutableArray arrayWithCapacity:5];
+            if ([transfer respondsToSelector:@selector(localPath)]) {
+                id lp = [transfer localPath];
+                if ([lp isKindOfClass:[NSString class]] && [(NSString *)lp length] > 0) {
+                    if (!firstDiagLogged) firstHasLocalPath = YES;
+                    [candidates addObject:lp];
+                }
+            }
+            if ([transfer respondsToSelector:@selector(localURL)]) {
+                id url = [transfer localURL];
+                if ([url isKindOfClass:[NSURL class]]) {
+                    NSString *up = [(NSURL *)url path];
+                    if (up.length > 0) {
+                        if (!firstDiagLogged) firstHasLocalURL = YES;
+                        [candidates addObject:up];
+                    }
+                }
+            }
+            if ([transfer respondsToSelector:@selector(filename)]) {
+                id fn = [transfer filename];
+                if ([fn isKindOfClass:[NSString class]] && [(NSString *)fn length] > 0) {
+                    if (!firstDiagLogged) firstHasFilename = YES;
+                    [candidates addObject:fn];
+                }
+            }
+            NSString *kvcLocal = SafeTransferKVCString(transfer, @"localPath");
+            if (kvcLocal.length > 0) {
+                if (!firstDiagLogged) firstHasLocalPath = YES;
+                [candidates addObject:kvcLocal];
+            }
+            NSString *kvcFn = SafeTransferKVCString(transfer, @"filename");
+            if (kvcFn.length > 0) {
+                if (!firstDiagLogged) firstHasFilename = YES;
+                [candidates addObject:kvcFn];
+            }
+
+            NSString *resolved = nil;
+            for (NSString *rawCand in candidates) {
+                NSString *expanded = ExpandMobilePath(rawCand);
+                if (!expanded.length) continue;
+                BOOL isDir = NO;
+                BOOL exists = [[NSFileManager defaultManager] fileExistsAtPath:expanded isDirectory:&isDir] && !isDir;
+                if (!firstDiagLogged && exists) firstExists = YES;
+                if (exists && IsLikelyImageTransferPath(expanded, transfer)) {
+                    resolved = expanded;
+                    break;
+                }
+            }
+            firstDiagLogged = YES;
+
+            if (resolved.length > 0 && ![seenPaths containsObject:resolved]) {
+                [seenPaths addObject:resolved];
+                [paths addObject:resolved];
+            }
+        }
+    } @catch (NSException *ex) {
+        MsgHookLog([NSString stringWithFormat:@"[imagent] ExtractMessageImagePaths exc=%@", ex.name ?: @""]);
+    }
+
+    if (paths.count == 0) {
+        MsgHookLog([NSString stringWithFormat:@"[imagent] Transfer extract: guids=%lu paths=0 hasLocalPath=%d hasLocalURL=%d hasFilename=%d exists=%d",
+                    (unsigned long)guids.count,
+                    firstHasLocalPath ? 1 : 0,
+                    firstHasLocalURL ? 1 : 0,
+                    firstHasFilename ? 1 : 0,
+                    firstExists ? 1 : 0]);
+    } else {
+        MsgHookLog([NSString stringWithFormat:@"[imagent] Transfer extract: guids=%lu paths=%lu",
+                    (unsigned long)guids.count,
+                    (unsigned long)paths.count]);
+    }
+    return [paths copy];
+}
+
+static NSString *CleanOutgoingTextForIPC(NSString *rawText) {
+    if (![rawText isKindOfClass:[NSString class]] || rawText.length == 0) {
+        return @"";
+    }
+    NSString *noObj = [rawText stringByReplacingOccurrencesOfString:@"\uFFFC" withString:@""];
+    return [noObj stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
+}
+
+static void MarkMessageTransfersFinishedLocally(NSArray *transferGUIDs) {
+    if (![transferGUIDs isKindOfClass:[NSArray class]] || transferGUIDs.count == 0) {
+        return;
+    }
+    @try {
+        Class centerCls = objc_getClass("IMDFileTransferCenter");
+        id center = (centerCls && [centerCls respondsToSelector:@selector(sharedInstance)])
+            ? [centerCls performSelector:@selector(sharedInstance)]
+            : nil;
+        if (!center) return;
+        for (NSString *guid in transferGUIDs) {
+            if (![guid isKindOfClass:[NSString class]] || guid.length == 0) continue;
+            id transfer = [center respondsToSelector:@selector(transferForGUID:)]
+                ? [center transferForGUID:guid]
+                : nil;
+            if (transfer && [transfer respondsToSelector:@selector(setTransferState:)]) {
+                [transfer setTransferState:5];
+            }
+            if ([center respondsToSelector:@selector(endTransfer:)]) {
+                [center endTransfer:guid];
+            }
+        }
+    } @catch (NSException *ex) {
+        MsgHookLog([NSString stringWithFormat:@"[imagent] MarkMessageTransfersFinishedLocally exc=%@", ex.name ?: @""]);
+    }
+}
+
+static void QueueConfig(id session,
+                        NSString *sender,
+                        NSString *text,
+                        NSArray *imagePaths,
+                        NSString *guid,
+                        unsigned char style) {
+    // Keep requests in send order per channel without letting DeepSeek network calls block config/test.
+    BOOL isDeepSeek = imb_is_deepseek_account(sender.UTF8String, '-') ? YES : NO;
+    BOOL isTest = imb_is_test_account(sender.UTF8String, '-') ? YES : NO;
+    int timeoutSec = imb_account_ipc_timeout_sec(sender.UTF8String);
+    dispatch_queue_t targetQueue = isDeepSeek ? GetDeepSeekCommandQueue() : GetConfigCommandQueue();
+    NSArray *safeImagePaths = ([imagePaths isKindOfClass:[NSArray class]] && imagePaths.count > 0)
+        ? [imagePaths copy]
+        : nil;
+    NSString *safeText = isDeepSeek ? CleanOutgoingTextForIPC(text) : ([text isKindOfClass:[NSString class]] ? text : @"");
+
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    __block int token = NOTIFY_TOKEN_INVALID;
+    notify_register_dispatch(TypingDone(guid).UTF8String, &token, dispatch_get_main_queue(),
+                             ^(int t){ (void)t; dispatch_semaphore_signal(done); });
+    dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, 6 * NSEC_PER_SEC);
+    dispatch_async(targetQueue, ^{
+        // MobileSMS may have exited or used a different GUID. Never block imagent's main thread.
+        long timedOut = dispatch_semaphore_wait(done, deadline);
+        MsgHookLog(timedOut ? @"reply: typing timeout" : @"reply: typing ended");
+        if (token != NOTIFY_TOKEN_INVALID) notify_cancel(token);
+        if (!IsBridgeEnabledNow()) return;
+        NSMutableDictionary *payload = [NSMutableDictionary dictionaryWithCapacity:3];
+        payload[@"account"] = sender;
+        payload[@"text"] = safeText;
+        if (isDeepSeek && safeImagePaths.count > 0) {
+            payload[@"imagePaths"] = safeImagePaths;
+            MsgHookLog([NSString stringWithFormat:@"[imagent] Forwarding %lu image(s) to daemon for %@",
+                        (unsigned long)safeImagePaths.count, sender]);
+        }
+        NSString *reply = SendConfigSocketRequest(payload, timeoutSec);
+        if (isDeepSeek && reply.length > 0) {
+            MarkDeepSeekInitCompleted();
+        }
+        NSString *fallback = isDeepSeek
+            ? @"DeepSeek 服务暂不可用或请求超时，请稍后重试。"
+            : (isTest ? @"无法读取测试文件，请稍后重试。" : @"无法确认配置状态，请重新查询。");
+        InjectReply(session, sender, reply ?: fallback, style);
     });
 }
 
@@ -1773,18 +1742,22 @@ static BOOL HasRealLoggedInIMessageAccount(void) {
 
 static BOOL TryInterceptOutgoing(id session, id message, id chat, unsigned char style) {
     gActiveSession = session;
-    gLastChatStyle = style;
 
     NSString *chatIdent = ExtractChatIdentifier(chat);
     NSString *msgText = ExtractMessageText(message);
     NSString *msgGuid = ExtractMessageGuid(message);
+    NSArray *transferGUIDs = nil;
+    NSArray *imagePaths = ExtractMessageImagePaths(message, &transferGUIDs);
+    BOOL rawHasObjPlaceholder = ([msgText rangeOfString:@"\uFFFC"].location != NSNotFound);
+    BOOL hasAttachments = (imagePaths.count > 0 || transferGUIDs.count > 0 || rawHasObjPlaceholder);
     BOOL hasRealAcct = HasRealLoggedInIMessageAccount();
 
-    if (!imb_should_intercept_outgoing_for_account(IsBridgeEnabledNow(),
-                                                   hasRealAcct ? true : false,
-                                                   [chatIdent UTF8String],
-                                                   [chatIdent UTF8String],
-                                                   [msgText UTF8String])) {
+    if (!imb_should_intercept_outgoing_with_attachments(IsBridgeEnabledNow(),
+                                                        hasRealAcct ? true : false,
+                                                        [chatIdent UTF8String],
+                                                        [chatIdent UTF8String],
+                                                        [msgText UTF8String],
+                                                        hasAttachments ? true : false)) {
         return NO;
     }
 
@@ -1819,6 +1792,9 @@ static BOOL TryInterceptOutgoing(id session, id message, id chat, unsigned char 
     }
 
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (transferGUIDs.count > 0) {
+            MarkMessageTransfersFinishedLocally(transferGUIDs);
+        }
         if ([session respondsToSelector:@selector(didSendMessage:forChat:style:)]) {
             [session didSendMessage:message forChat:chat style:style];
         }
@@ -1828,13 +1804,28 @@ static BOOL TryInterceptOutgoing(id session, id message, id chat, unsigned char 
         if (msgGuid.length > 0 && [session respondsToSelector:@selector(didReceiveMessageDeliveryReceiptForMessageID:date:)]) {
             [session didReceiveMessageDeliveryReceiptForMessageID:msgGuid date:[NSDate date]];
         }
-        MsgHookLog([NSString stringWithFormat:@"[imagent] Marked outgoing message sent+delivered (chat=%@, guid=%@)", chatIdent, msgGuid]);
+        MsgHookLog([NSString stringWithFormat:@"[imagent] Marked outgoing message sent+delivered (chat=%@, guid=%@, images=%lu)",
+                    chatIdent, msgGuid, (unsigned long)imagePaths.count]);
     });
 
-    NSString *uplinkRecipient = imb_is_local_virtual_handle([chatIdent UTF8String])
-        ? chatIdent
-        : @IMB_DEFAULT_BRIDGE_HANDLE;
-    SendUplinkAsync(uplinkRecipient, msgText, msgGuid);
+    const char *account = imb_config_account(chatIdent.UTF8String, style);
+    if (account && strlen(chatIdent.UTF8String) == [chatIdent lengthOfBytesUsingEncoding:NSUTF8StringEncoding]) {
+        NSString *acctStr = [NSString stringWithUTF8String:account];
+        BOOL isDeepSeek = imb_is_deepseek_account(account, '-') ? YES : NO;
+        if (isDeepSeek && hasAttachments && imagePaths.count == 0) {
+            /* Never forward bare U+FFFC attachment placeholder to DeepSeek API */
+            dispatch_async(GetDeepSeekCommandQueue(), ^{
+                if (!IsBridgeEnabledNow()) return;
+                InjectReply(session,
+                            acctStr,
+                            @"未能读取到图片附件文件，请检查 airimessage7d.log 中的 Transfer extract 日志。",
+                            style);
+            });
+            return YES;
+        }
+        NSString *ipcText = (isDeepSeek || hasAttachments) ? CleanOutgoingTextForIPC(msgText) : msgText;
+        QueueConfig(session, acctStr, ipcText, imagePaths, msgGuid, style);
+    }
     return YES;
 }
 
@@ -1869,8 +1860,12 @@ static void hook_IMDServiceSession_processMessageForSending(id self, SEL _cmd, i
     NSString *chatIdent = ExtractChatIdentifier(chat);
     NSString *msgText = ExtractMessageText(message);
     NSString *msgGuid = ExtractMessageGuid(message);
-    MsgHookLog([NSString stringWithFormat:@"[imagent] processMessageForSending chat=%@ guid=%@ hasBlock=%d",
-                chatIdent, msgGuid, completionBlock ? 1 : 0]);
+    NSArray *transferGUIDs = nil;
+    NSArray *imagePaths = ExtractMessageImagePaths(message, &transferGUIDs);
+    BOOL rawHasObjPlaceholder = ([msgText rangeOfString:@"\uFFFC"].location != NSNotFound);
+    BOOL hasAttachments = (imagePaths.count > 0 || transferGUIDs.count > 0 || rawHasObjPlaceholder);
+    MsgHookLog([NSString stringWithFormat:@"[imagent] processMessageForSending chat=%@ guid=%@ hasBlock=%d images=%lu",
+                chatIdent, msgGuid, completionBlock ? 1 : 0, (unsigned long)imagePaths.count]);
 
     IMDServiceSessionProcessFn orig = LookupOrigProcess(self);
     if (orig) {
@@ -1881,11 +1876,12 @@ static void hook_IMDServiceSession_processMessageForSending(id self, SEL _cmd, i
     }
 
     BOOL hasRealAcct = HasRealLoggedInIMessageAccount();
-    if (imb_should_intercept_outgoing_for_account(IsBridgeEnabledNow(),
-                                                   hasRealAcct ? true : false,
-                                                   [chatIdent UTF8String],
-                                                   [chatIdent UTF8String],
-                                                   [msgText UTF8String])) {
+    if (imb_should_intercept_outgoing_with_attachments(IsBridgeEnabledNow(),
+                                                       hasRealAcct ? true : false,
+                                                       [chatIdent UTF8String],
+                                                       [chatIdent UTF8String],
+                                                       [msgText UTF8String],
+                                                       hasAttachments ? true : false)) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             if (!IsGuidRecentlyIntercepted([msgGuid UTF8String])) {
                 MsgHookLog([NSString stringWithFormat:@"[imagent] processMessageForSending fallback intercept (chat=%@, guid=%@)",
@@ -1990,6 +1986,9 @@ static void hook_IMDServiceSession_sessionDidBecomeActive(id self, SEL _cmd) {
     gActiveSession = self;
     if (orig_IMDServiceSession_sessionDidBecomeActive) {
         orig_IMDServiceSession_sessionDidBecomeActive(self, _cmd);
+    }
+    if (IsBridgeEnabledNow()) {
+        TriggerDeepSeekInitialMessageIfNeeded(self);
     }
 }
 
@@ -2212,22 +2211,16 @@ static id FindActiveIMessageSession(void) {
     return sess;
 }
 
-static void InjectFZMessageOnMainThread(const imb_fz_message_spec_t *specCopy) {
-    if (!imb_validate_fz_message_spec(specCopy)) {
-        return;
-    }
-    NSString *sender = [NSString stringWithUTF8String:specCopy->sender] ?: @IMB_DEFAULT_BRIDGE_HANDLE;
-    NSString *text = [NSString stringWithUTF8String:specCopy->text] ?: @"";
-    NSString *guid = [NSString stringWithUTF8String:specCopy->guid] ?: [[NSUUID UUID] UUIDString];
-    uint64_t flags = specCopy->flags;
-    NSDate *msgDate = [NSDate dateWithTimeIntervalSince1970:specCopy->timestamp];
-
+static void InjectReply(id session, NSString *sender, NSString *text, unsigned char style) {
+    NSString *guid = [[NSUUID UUID] UUIDString];
+    uint64_t flags = IMB_FZ_FLAG_INCOMING_DEFAULT;
+    NSDate *msgDate = [NSDate date];
     dispatch_async(dispatch_get_main_queue(), ^{
         dlopen("/System/Library/PrivateFrameworks/IMFoundation.framework/IMFoundation", RTLD_LAZY);
         dlopen("/System/Library/PrivateFrameworks/IMDaemonCore.framework/IMDaemonCore", RTLD_LAZY);
 
         Class fzClass = objc_getClass("FZMessage");
-        id session = FindActiveIMessageSession();
+        if (!IsBridgeEnabledNow()) return;
         if (!fzClass || !session) {
             MsgHookLog([NSString stringWithFormat:@"Downlink drop: fzClass=%p session=%p", fzClass, session]);
             return;
@@ -2250,87 +2243,68 @@ static void InjectFZMessageOnMainThread(const imb_fz_message_spec_t *specCopy) {
         if ([msg respondsToSelector:@selector(setIsDelivered:)]) [msg setIsDelivered:YES];
 
         if ([session respondsToSelector:@selector(didReceiveMessage:forChat:style:)]) {
-            [session didReceiveMessage:msg forChat:sender style:gLastChatStyle];
-            MsgHookLog([NSString stringWithFormat:@"Injected FZMessage from %@: %@", sender, text]);
+            [session didReceiveMessage:msg forChat:sender style:style];
         } else {
             MsgHookLog(@"Active IMDServiceSession missing didReceiveMessage:forChat:style:");
         }
     });
 }
 
-static void *DownlinkServerThread(void *arg) {
-    (void)arg;
-    uint16_t port = imb_get_inject_port();
-    int listenFd = socket(AF_INET, SOCK_STREAM, 0);
-    if (listenFd < 0) {
-        MsgHookLog(@"Failed to create downlink socket");
-        return NULL;
+static void TriggerDeepSeekInitialMessageIfNeeded(id preferredSession) {
+    if (gIsMobileSMS || !IsBridgeEnabledNow()) return;
+
+    pthread_mutex_lock(&gDeepSeekInitLock);
+    if (gDeepSeekInitCompleted || gDeepSeekInitInFlight) {
+        pthread_mutex_unlock(&gDeepSeekInitLock);
+        return;
     }
-
-    int yes = 1;
-    setsockopt(listenFd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
-
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(port);
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-
-    if (bind(listenFd, (struct sockaddr *)&addr, sizeof(addr)) != 0 ||
-        listen(listenFd, 16) != 0) {
-        MsgHookLog([NSString stringWithFormat:@"Downlink bind/listen failed on 127.0.0.1:%u errno=%d", port, errno]);
-        close(listenFd);
-        return NULL;
+    if (imb_has_deepseek_init_sent(NULL)) {
+        gDeepSeekInitCompleted = YES;
+        pthread_mutex_unlock(&gDeepSeekInitLock);
+        return;
     }
+    gDeepSeekInitInFlight = YES;
+    pthread_mutex_unlock(&gDeepSeekInitLock);
 
-    gDownlinkListenFd = listenFd;
-    MsgHookLog([NSString stringWithFormat:@"Downlink FZMessage listener started on 127.0.0.1:%u", port]);
-
-    while (1) {
-        int clientFd = accept(listenFd, NULL, NULL);
-        if (clientFd < 0) {
-            if (errno == EINTR) continue;
-            break;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        id session = preferredSession ?: FindActiveIMessageSession();
+        if (!session || !IsBridgeEnabledNow()) {
+            pthread_mutex_lock(&gDeepSeekInitLock);
+            gDeepSeekInitInFlight = NO;
+            pthread_mutex_unlock(&gDeepSeekInitLock);
+            return;
         }
-
-        struct timeval tv;
-        tv.tv_sec = 2;
-        tv.tv_usec = 0;
-        setsockopt(clientFd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-
-        char buf[16384];
-        size_t total = 0;
-        while (total + 1 < sizeof(buf)) {
-            ssize_t r = recv(clientFd, buf + total, sizeof(buf) - 1 - total, 0);
-            if (r <= 0) break;
-            total += (size_t)r;
-            buf[total] = '\0';
-            if (strchr(buf, '\n') != NULL && strncmp(buf, "POST ", 5) != 0) {
-                break;
+        dispatch_async(GetDeepSeekCommandQueue(), ^{
+            if (!IsBridgeEnabledNow()) {
+                pthread_mutex_lock(&gDeepSeekInitLock);
+                gDeepSeekInitInFlight = NO;
+                pthread_mutex_unlock(&gDeepSeekInitLock);
+                return;
             }
-            if (strchr(buf, '}') != NULL && strncmp(buf, "POST ", 5) != 0) {
-                break;
+            NSDictionary *payload = @{
+                @"account": @"deepseek@airimessage7",
+                @"action": @"init",
+                @"text": @"init"
+            };
+            NSString *reply = SendConfigSocketRequest(payload, 5);
+            const char *utf8 = reply.length > 0 ? reply.UTF8String : NULL;
+            if (utf8 && air_is_pure_json_object_text(utf8, strlen(utf8))) {
+                BOOL marked = imb_mark_deepseek_init_sent(NULL) ? YES : NO;
+                pthread_mutex_lock(&gDeepSeekInitLock);
+                gDeepSeekInitCompleted = YES;
+                gDeepSeekInitInFlight = NO;
+                pthread_mutex_unlock(&gDeepSeekInitLock);
+                MsgHookLog([NSString stringWithFormat:@"[imagent] Injecting DeepSeek init config len=%lu marked=%d",
+                            (unsigned long)reply.length, marked ? 1 : 0]);
+                InjectReply(session, @"deepseek@airimessage7", reply, '-');
+            } else {
+                pthread_mutex_lock(&gDeepSeekInitLock);
+                gDeepSeekInitInFlight = NO;
+                pthread_mutex_unlock(&gDeepSeekInitLock);
+                MsgHookLog(@"[imagent] DeepSeek init fetch unavailable; will retry on next activation");
             }
-        }
-
-        imb_fz_message_spec_t spec;
-        int rc = imb_parse_downlink_payload(buf, total, &spec);
-        if (rc == 0 && imb_validate_fz_message_spec(&spec)) {
-            InjectFZMessageOnMainThread(&spec);
-            const char *okResp = (strncmp(buf, "POST ", 5) == 0)
-                ? "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}"
-                : "{\"ok\":true}\n";
-            send(clientFd, okResp, strlen(okResp), 0);
-        } else {
-            const char *errResp = (strncmp(buf, "POST ", 5) == 0)
-                ? "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: 12\r\nConnection: close\r\n\r\n{\"ok\":false}"
-                : "{\"ok\":false}\n";
-            send(clientFd, errResp, strlen(errResp), 0);
-        }
-        close(clientFd);
-    }
-
-    return NULL;
+        });
+    });
 }
 
 static void InstallHookIfPresent(Class cls, SEL sel, IMP hookImp, IMP *origOut) {
@@ -2351,7 +2325,7 @@ static void InstallClassHookIfPresent(Class cls, SEL sel, IMP hookImp, IMP *orig
 }
 
 __attribute__((constructor))
-static void IMBridgeIMInit(void) {
+static void AirImessage7Init(void) {
     NSString *procName = [[NSProcessInfo processInfo] processName] ?: @"";
     NSString *bundleId = [[NSBundle mainBundle] bundleIdentifier] ?: @"";
     BOOL isMobileSMS = ([bundleId isEqualToString:@"com.apple.MobileSMS"] ||
@@ -2363,24 +2337,19 @@ static void IMBridgeIMInit(void) {
     }
     gIsMobileSMS = isMobileSMS;
 
-    notify_register_check(kNotifyToggle, &gToggleToken);
-    RefreshBridgeStateFromDiskAndNotify();
-
-    notify_register_dispatch(kNotifyToggle, &gToggleWatchToken, dispatch_get_main_queue(), ^(int token) {
+    notify_register_check(kNotifyState, &gStateToken);
+    notify_register_dispatch(kNotifyState, &gStateWatch, dispatch_get_main_queue(), ^(int token) {
         (void)token;
-        RefreshBridgeStateFromDiskAndNotify();
-    });
-    notify_register_dispatch(kNotifyStart, &gStartWatchToken, dispatch_get_main_queue(), ^(int token) {
-        (void)token;
-        gBridgeEnabled = YES;
-        if (!gIsMobileSMS) {
-            HookAllLoadedSessionSubclasses();
-            (void)FindActiveIMessageSession();
+        BOOL enabled = IsBridgeEnabledNow();
+        if (gIsMobileSMS && !enabled) {
+            CancelTyping();
+            [[AirRichTextRenderer sharedRenderer] purgeCaches];
         }
-    });
-    notify_register_dispatch(kNotifyStop, &gStopWatchToken, dispatch_get_main_queue(), ^(int token) {
-        (void)token;
-        gBridgeEnabled = NO;
+        if (!gIsMobileSMS && enabled) {
+            HookAllLoadedSessionSubclasses();
+            id sess = FindActiveIMessageSession();
+            TriggerDeepSeekInitialMessageIfNeeded(sess);
+        }
     });
 
     dlopen("/System/Library/PrivateFrameworks/IMFoundation.framework/IMFoundation", RTLD_LAZY);
@@ -2476,15 +2445,16 @@ static void IMBridgeIMInit(void) {
                              (IMP)hook_IMChat_canSendMessage, (IMP *)&orig_IMChat_canSendMessage);
         InstallHookIfPresent(imChatCls, NSSelectorFromString(@"canSendTransfer:"),
                              (IMP)hook_IMChat_canSendTransfer, (IMP *)&orig_IMChat_canSendTransfer);
-        if (isMobileSMS) {
-            InstallHookIfPresent(imChatCls, NSSelectorFromString(@"sendMessage:"),
-                                 (IMP)hook_IMChat_sendMessage, (IMP *)&orig_IMChat_sendMessage);
-        }
     }
 
     if (isMobileSMS) {
         dlopen("/System/Library/PrivateFrameworks/ChatKit.framework/ChatKit", RTLD_LAZY);
         dlopen("/System/Library/PrivateFrameworks/CommunicationsSetupUI.framework/CommunicationsSetupUI", RTLD_LAZY);
+
+        InstallTypingHooks();
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            InstallTypingHooks();
+        });
 
         Class madridSvcCls = objc_getClass("CKMadridService");
         if (madridSvcCls) {
@@ -2538,23 +2508,7 @@ static void IMBridgeIMInit(void) {
                                  (IMP)hook_CKMessageEntryView_privShouldDisableSendButton, (IMP *)&orig_CKMessageEntryView_privShouldDisableSendButton);
         }
 
-        Class ckTextBalloonCls = objc_getClass("CKTextBalloonView");
-        if (ckTextBalloonCls) {
-            InstallHookIfPresent(ckTextBalloonCls, @selector(setAttributedText:),
-                                 (IMP)hook_CKTextBalloonView_setAttributedText, (IMP *)&orig_CKTextBalloonView_setAttributedText);
-            InstallHookIfPresent(ckTextBalloonCls, NSSelectorFromString(@"prepareForDisplay"),
-                                 (IMP)hook_CKTextBalloonView_prepareForDisplay, (IMP *)&orig_CKTextBalloonView_prepareForDisplay);
-            InstallHookIfPresent(ckTextBalloonCls, NSSelectorFromString(@"sizeThatFits:textAlignmentInsets:"),
-                                 (IMP)hook_CKTextBalloonView_sizeThatFitsInsets, (IMP *)&orig_CKTextBalloonView_sizeThatFitsInsets);
-        }
-
-        Class ckBalloonTextCls = objc_getClass("CKBalloonTextView");
-        if (ckBalloonTextCls) {
-            InstallHookIfPresent(ckBalloonTextCls, @selector(setAttributedText:),
-                                 (IMP)hook_CKBalloonTextView_setAttributedText, (IMP *)&orig_CKBalloonTextView_setAttributedText);
-            InstallHookIfPresent(ckBalloonTextCls, NSSelectorFromString(@"sizeThatFits:textAlignmentInsets:isSingleLine:"),
-                                 (IMP)hook_CKBalloonTextView_sizeThatFitsInsetsSingle, (IMP *)&orig_CKBalloonTextView_sizeThatFitsInsetsSingle);
-        }
+        [AirRichTextRenderer initializeForMobileSMSIfNeeded];
 
         /* Pre-presentation blocking for CNFReg* / CKRegistration* (zero-frame flash) */
         Class uiVcCls = objc_getClass("UIViewController");
@@ -2692,18 +2646,20 @@ static void IMBridgeIMInit(void) {
             HookAllLoadedSessionSubclasses();
         }];
 
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            HookAllLoadedSessionSubclasses();
+        notify_register_dispatch(kNotifyDeepSeekInit, &gDeepSeekInitWatch, dispatch_get_main_queue(), ^(int token) {
+            (void)token;
             if (IsBridgeEnabledNow()) {
-                (void)FindActiveIMessageSession();
+                TriggerDeepSeekInitialMessageIfNeeded(nil);
             }
         });
 
-        pthread_t tid;
-        pthread_attr_t attr;
-        pthread_attr_init(&attr);
-        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-        pthread_create(&tid, &attr, DownlinkServerThread, NULL);
-        pthread_attr_destroy(&attr);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            HookAllLoadedSessionSubclasses();
+            if (IsBridgeEnabledNow()) {
+                id sess = FindActiveIMessageSession();
+                TriggerDeepSeekInitialMessageIfNeeded(sess);
+            }
+        });
+
     }
 }

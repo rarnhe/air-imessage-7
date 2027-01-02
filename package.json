@@ -1,13 +1,14 @@
 {
-  "name": "imbridge",
+  "name": "airimessage7",
   "version": "1.0.0",
-  "description": "Headless iOS 7 iPad Air iMessage activation bridge, bottom banner hijack, and sequential bulletin daemon",
+  "description": "Headless iOS 7 iMessage integration, rich text rendering and local configuration conversations",
   "private": true,
   "type": "module",
   "engines": {
     "node": ">=22.18.0"
   },
   "scripts": {
+    "sync:manifest": "node --input-type=module -e \"import {syncManifest} from './scripts/manifest.ts'; syncManifest()\"",
     "test": "node tests/run-tests.ts",
     "test:conventions": "node tests/test_repo_conventions.ts",
     "build": "node scripts/build-ios7.ts",
@@ -15,7 +16,8 @@
     "verify:packages": "node scripts/verify-packages.ts",
     "verify": "node tests/run-tests.ts && node scripts/build-ios7.ts && node scripts/verify-packages.ts",
     "install:ios7": "node scripts/install-ipa-deb.ts",
+    "uninstall:ios7": "node scripts/uninstall-ipa-deb.ts",
     "typecheck": "tsc --noEmit",
-    "clean": "node -e \"import('node:fs').then(fs=>{fs.rmSync('dist',{recursive:true,force:true});fs.rmSync('/tmp/imbridge_tests',{recursive:true,force:true});fs.rmSync('/tmp/imagent_bridge_tests',{recursive:true,force:true});})\""
+    "clean": "node -e \"import('node:fs').then(fs=>{fs.rmSync('dist',{recursive:true,force:true});fs.rmSync('/tmp/airimessage7_tests',{recursive:true,force:true});fs.rmSync('/tmp/imagent_bridge_tests',{recursive:true,force:true});})\""
   }
 }

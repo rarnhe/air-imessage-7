@@ -46,28 +46,22 @@ jobs:
       - name: Run C core unit tests with AddressSanitizer + UBSan
         run: |
           set -euo pipefail
-          ASAN_OUT="$(mktemp -d /tmp/imbridge-asan.XXXXXX)"
+          ASAN_OUT="$(mktemp -d /tmp/airimessage7-asan.XXXXXX)"
           trap 'rm -rf "${ASAN_OUT}"' EXIT
           CFLAGS="-std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer"
           gcc ${CFLAGS} -Isrc/imessage src/imessage/message_core.c tests/test_message_core.c -o "${ASAN_OUT}/test_message_core"
           "${ASAN_OUT}/test_message_core"
-          if [[ -f tests/test_richtext_core.c ]]; then
-            gcc ${CFLAGS} -Isrc/imessage src/imessage/richtext_core.c tests/test_richtext_core.c -o "${ASAN_OUT}/test_richtext_core"
-            "${ASAN_OUT}/test_richtext_core"
-          fi
-          gcc ${CFLAGS} -Isrc/springboard src/springboard/banner_core.c tests/test_banner_core.c -lm -o "${ASAN_OUT}/test_banner_core"
-          "${ASAN_OUT}/test_banner_core"
-          if [[ -f tests/test_daemon_core.c ]]; then
-            gcc ${CFLAGS} -D_POSIX_C_SOURCE=200809L -Isrc/daemon src/daemon/daemon_core.c tests/test_daemon_core.c -lpthread -o "${ASAN_OUT}/test_daemon_core"
-            "${ASAN_OUT}/test_daemon_core"
-          fi
+          gcc ${CFLAGS} -Isrc/richtext -Ivendor/md4c vendor/md4c/md4c.c vendor/md4c/entity.c src/richtext/air_markdown_core.c src/richtext/air_math_layout_core.c tests/test_richtext_core.c -lm -o "${ASAN_OUT}/test_richtext_core"
+          "${ASAN_OUT}/test_richtext_core"
+          gcc ${CFLAGS} -Isrc/richtext src/richtext/air_math_layout_core.c tests/test_math_layout_core.c -lm -o "${ASAN_OUT}/test_math_layout_core"
+          "${ASAN_OUT}/test_math_layout_core"
 
       - name: Verify repo conventions, PNG icons, Info.plist & TypeScript tooling
         run: node tests/test_repo_conventions.ts
 
       - name: TypeScript typecheck
         run: |
-          TS_TMP="$(mktemp -d /tmp/imbridge-ts.XXXXXX)"
+          TS_TMP="$(mktemp -d /tmp/airimessage7-ts.XXXXXX)"
           trap 'rm -rf "${TS_TMP}"' EXIT
           npm install --no-save --ignore-scripts --no-audit --no-fund --prefix "${TS_TMP}" typescript @types/node
           "${TS_TMP}/node_modules/.bin/tsc" -p tsconfig.json --typeRoots "${TS_TMP}/node_modules/@types"
@@ -92,7 +86,7 @@ jobs:
 
       - name: TypeScript typecheck
         run: |
-          $tsTmp = Join-Path $env:RUNNER_TEMP "imbridge-ts"
+          $tsTmp = Join-Path $env:RUNNER_TEMP "airimessage7-ts"
           npm install --no-save --ignore-scripts --no-audit --no-fund --prefix $tsTmp typescript "@types/node"
           & "$tsTmp\node_modules\.bin\tsc.cmd" -p tsconfig.json --typeRoots "$tsTmp\node_modules\@types"
 
@@ -140,41 +134,52 @@ jobs:
           rm -rf /tmp/theos-sdks
 
       - name: Cross-compile iOS 7.0 arm64 IPA & DEB packages
-        run: node scripts/build-ios7.ts
+        run: |
+          # Simulate a Windows Node host with no Node runtime available to build.sh.
+          host_node="$(command -v node)"
+          node() { echo "Unexpected Node invocation inside Bash" >&2; return 127; }
+          export -f node
+          "$host_node" scripts/build-ios7.ts
 
       - name: Verify arm64 Mach-O binaries, plists, icons & package contents
         run: |
           set -euo pipefail
+          source src/manifest.mk
           node scripts/verify-packages.ts
           echo "=== dist/ Contents ==="
           ls -lh dist/
           echo "=== IPA Contents ==="
-          unzip -l dist/IMBridge.ipa
+          unzip -l dist/${APP_NAME}.ipa
           echo "=== DEB Metadata & Contents ==="
-          dpkg-deb -I dist/com.local.imbridge_1.0.0_iphoneos-arm.deb
-          dpkg-deb -c dist/com.local.imbridge_1.0.0_iphoneos-arm.deb
+          dpkg-deb -I dist/${BUNDLE_ID}_${APP_VERSION}_iphoneos-arm.deb
+          dpkg-deb -c dist/${BUNDLE_ID}_${APP_VERSION}_iphoneos-arm.deb
 
           INSP_DIR="$(mktemp -d /tmp/inspect-pkgs.XXXXXX)"
           trap 'rm -rf "${INSP_DIR}"' EXIT
-          unzip -q dist/IMBridge.ipa -d "${INSP_DIR}/ipa"
-          dpkg-deb -x dist/com.local.imbridge_1.0.0_iphoneos-arm.deb "${INSP_DIR}/deb"
+          unzip -q dist/${APP_NAME}.ipa -d "${INSP_DIR}/ipa"
+          dpkg-deb -x dist/${BUNDLE_ID}_${APP_VERSION}_iphoneos-arm.deb "${INSP_DIR}/deb"
           OTOOL="${THEOS}/toolchain/linux/iphone/bin/otool"
           for bin in \
-            "${INSP_DIR}/ipa/Payload/IMBridge.app/IMBridge" \
-            "${INSP_DIR}/deb/Library/MobileSubstrate/DynamicLibraries/IMBridgeIM.dylib" \
-            "${INSP_DIR}/deb/Library/MobileSubstrate/DynamicLibraries/IMBridgeSpringBoard.dylib" \
-            "${INSP_DIR}/deb/System/Library/BulletinBoardPlugins/IMBridgeBulletin.bundle/IMBridgeBulletin" \
-            "${INSP_DIR}/deb/usr/local/bin/imbridged" ; do
+            "${INSP_DIR}/ipa/Payload/${APP_NAME}.app/${APP_NAME}" \
+            "${INSP_DIR}/deb/Library/MobileSubstrate/DynamicLibraries/${TWEAK_ID}.dylib" \
+            "${INSP_DIR}/deb/usr/local/bin/${DAEMON_NAME}" ; do
             echo "--- otool -hv ${bin##*/} ---"
             "${OTOOL}" -hv "${bin}"
+            echo "--- otool -L ${bin##*/} ---"
+            "${OTOOL}" -L "${bin}"
+            if "${OTOOL}" -L "${bin}" | grep -qi "Carbon"; then
+              echo "ERROR: Forbidden Carbon.framework linkage in ${bin}" >&2
+              exit 1
+            fi
           done
 
       - name: Upload iOS 7 arm64 IPA, DEB & USB installer artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: imbridge-ios7-arm64-packages
+          name: airimessage7-ios7-arm64-packages
           path: |
-            dist/IMBridge.ipa
-            dist/com.local.imbridge_1.0.0_iphoneos-arm.deb
+            dist/*.ipa
+            dist/*.deb
             dist/install-ipa-deb.ts
+            dist/uninstall-ipa-deb.ts
           if-no-files-found: error

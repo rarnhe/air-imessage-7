@@ -13,4 +13,4 @@ verify: test build
 
 clean:
 	@$(MAKE) -C tests clean
-	@rm -rf /tmp/imbridge-build.* /tmp/imagent-build.* dist
+	@rm -rf /tmp/airimessage7-build.* /tmp/imagent-build.* dist
