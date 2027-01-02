@@ -74,26 +74,29 @@ static void AirAddRoundedRectPath(CGContextRef ctx, CGRect rect, CGFloat radius)
     CGContextClosePath(ctx);
 }
 
-static void AirDrawCodeBlockLangBadge(CGContextRef ctx, NSString *lang, CGRect cardRect) {
+static void AirDrawCodeBlockLangBadge(CGContextRef ctx,
+                                      NSString *lang,
+                                      CGRect cardRect,
+                                      CGFloat firstLineMinY,
+                                      BOOL isLightText) {
     if (!ctx || ![lang isKindOfClass:[NSString class]] || lang.length == 0) {
         return;
     }
     static CTFontRef sBadgeFont = NULL;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        sBadgeFont = CTFontCreateWithName(CFSTR("Menlo-Regular"), 10.0, NULL);
+        sBadgeFont = CTFontCreateWithName(CFSTR("Menlo-Regular"), 9.5, NULL);
         if (!sBadgeFont) {
-            sBadgeFont = CTFontCreateWithName(CFSTR("Helvetica"), 10.0, NULL);
+            sBadgeFont = CTFontCreateWithName(CFSTR("Helvetica"), 9.5, NULL);
         }
     });
     if (!sBadgeFont) {
         return;
     }
 
-    UIColor *badgeColor = [UIColor colorWithRed:(142.0 / 255.0)
-                                          green:(148.0 / 255.0)
-                                           blue:(168.0 / 255.0)
-                                          alpha:1.0];
+    UIColor *badgeColor = isLightText
+        ? [UIColor colorWithRed:1.0 green:1.0 blue:1.0 alpha:0.65]
+        : [UIColor colorWithRed:0.0 green:0.0 blue:0.0 alpha:0.42];
     NSDictionary *attrs = @{
         (NSString *)kCTFontAttributeName: (__bridge id)sBadgeFont,
         (NSString *)kCTForegroundColorAttributeName: (__bridge id)badgeColor.CGColor
@@ -107,8 +110,13 @@ static void AirDrawCodeBlockLangBadge(CGContextRef ctx, NSString *lang, CGRect c
     CGFloat ascent = 0.0, descent = 0.0, leading = 0.0;
     double lineW = CTLineGetTypographicBounds(line, &ascent, &descent, &leading);
     if (isfinite(lineW) && lineW > 0.0 && lineW < cardRect.size.width - 16.0) {
-        CGFloat x = CGRectGetMaxX(cardRect) - 10.0 - (CGFloat)lineW;
-        CGFloat baselineY = CGRectGetMinY(cardRect) + 4.0 + ascent;
+        CGFloat x = CGRectGetMaxX(cardRect) - 8.0 - (CGFloat)lineW;
+        CGFloat baselineY = firstLineMinY + ascent + 1.0;
+        CGFloat minBase = CGRectGetMinY(cardRect) + 3.0 + ascent;
+        CGFloat maxBase = CGRectGetMaxY(cardRect) - 3.0 - descent;
+        if (baselineY < minBase) baselineY = minBase;
+        if (maxBase >= minBase && baselineY > maxBase) baselineY = maxBase;
+
         CGAffineTransform savedTextMatrix = CGContextGetTextMatrix(ctx);
         CGPoint savedTextPosition = CGContextGetTextPosition(ctx);
         CGContextSaveGState(ctx);
@@ -131,166 +139,181 @@ static void AirDrawCodeBlockCardsInGlyphRange(NSLayoutManager *lm,
         return;
     }
 
-    NSTextStorage *ts = lm.textStorage;
-    if (!ts || ts.length == 0) {
-        return;
-    }
-    /* O(1) fast check: skip non-rich-text layout managers immediately */
-    if ([ts attribute:kAirRichTextRenderedAttributeName atIndex:0 effectiveRange:NULL] == nil) {
-        return;
-    }
-
-    NSArray *containers = lm.textContainers;
-    if (![containers isKindOfClass:[NSArray class]] || containers.count == 0) {
-        return;
-    }
-
-    NSUInteger totalGlyphs = lm.numberOfGlyphs;
-    if (totalGlyphs == 0 || glyphsToShow.location >= totalGlyphs) {
-        return;
-    }
-    NSRange clampedGlyphs = glyphsToShow;
-    if (NSMaxRange(clampedGlyphs) > totalGlyphs) {
-        clampedGlyphs.length = totalGlyphs - clampedGlyphs.location;
-    }
-    if (clampedGlyphs.length == 0) {
-        return;
-    }
-
-    NSRange actualGlyphRange = NSMakeRange(NSNotFound, 0);
-    NSRange charRange = [lm characterRangeForGlyphRange:clampedGlyphs actualGlyphRange:&actualGlyphRange];
-    if (charRange.location == NSNotFound || charRange.length == 0 || charRange.location >= ts.length) {
-        return;
-    }
-    NSRange clampedCharRange = NSIntersectionRange(charRange, NSMakeRange(0, ts.length));
-    if (clampedCharRange.length == 0) {
-        return;
-    }
-
-    __block CGContextRef ctx = NULL;
-    __block BOOL checkedCtx = NO;
-
-    [ts enumerateAttribute:kAirRichTextCodeBlockAttributeName
-                   inRange:clampedCharRange
-                   options:0
-                usingBlock:^(id value, NSRange attrRange, BOOL *stop) {
-        if (![value isKindOfClass:[NSDictionary class]] || attrRange.length == 0) {
+    @try {
+        NSTextStorage *ts = lm.textStorage;
+        if (!ts || ts.length == 0) {
             return;
         }
-        /* Expand to full contiguous code block attribute run so clipped partial redraws keep full card geometry */
-        NSRange fullBlockCharRange = NSMakeRange(NSNotFound, 0);
-        id fullVal = [ts attribute:kAirRichTextCodeBlockAttributeName
-                           atIndex:attrRange.location
-             longestEffectiveRange:&fullBlockCharRange
-                           inRange:NSMakeRange(0, ts.length)];
-        if (![fullVal isKindOfClass:[NSDictionary class]] || fullBlockCharRange.length == 0) {
-            fullBlockCharRange = attrRange;
+        /* O(1) fast check: skip non-rich-text layout managers immediately */
+        if ([ts attribute:kAirRichTextRenderedAttributeName atIndex:0 effectiveRange:NULL] == nil) {
+            return;
         }
 
-        if (!checkedCtx) {
-            checkedCtx = YES;
-            ctx = UIGraphicsGetCurrentContext();
+        NSArray *containers = lm.textContainers;
+        if (![containers isKindOfClass:[NSArray class]] || containers.count == 0) {
+            return;
+        }
+
+        NSUInteger totalGlyphs = lm.numberOfGlyphs;
+        if (totalGlyphs == 0 || glyphsToShow.location >= totalGlyphs) {
+            return;
+        }
+        NSRange clampedGlyphs = glyphsToShow;
+        if (NSMaxRange(clampedGlyphs) > totalGlyphs) {
+            clampedGlyphs.length = totalGlyphs - clampedGlyphs.location;
+        }
+        if (clampedGlyphs.length == 0) {
+            return;
+        }
+
+        NSRange actualGlyphRange = NSMakeRange(NSNotFound, 0);
+        NSRange charRange = [lm characterRangeForGlyphRange:clampedGlyphs actualGlyphRange:&actualGlyphRange];
+        if (charRange.location == NSNotFound || charRange.length == 0 || charRange.location >= ts.length) {
+            return;
+        }
+        NSRange clampedCharRange = NSIntersectionRange(charRange, NSMakeRange(0, ts.length));
+        if (clampedCharRange.length == 0) {
+            return;
+        }
+
+        __block CGContextRef ctx = NULL;
+        __block BOOL checkedCtx = NO;
+
+        [ts enumerateAttribute:kAirRichTextCodeBlockAttributeName
+                       inRange:clampedCharRange
+                       options:0
+                    usingBlock:^(id value, NSRange attrRange, BOOL *stop) {
+            if (![value isKindOfClass:[NSDictionary class]] || attrRange.length == 0) {
+                return;
+            }
+            NSRange fullBlockCharRange = NSMakeRange(NSNotFound, 0);
+            id fullVal = [ts attribute:kAirRichTextCodeBlockAttributeName
+                               atIndex:attrRange.location
+                 longestEffectiveRange:&fullBlockCharRange
+                               inRange:NSMakeRange(0, ts.length)];
+            if (![fullVal isKindOfClass:[NSDictionary class]] || fullBlockCharRange.length == 0) {
+                fullBlockCharRange = attrRange;
+            }
+
+            if (!checkedCtx) {
+                checkedCtx = YES;
+                ctx = UIGraphicsGetCurrentContext();
+                if (!ctx) {
+                    *stop = YES;
+                    return;
+                }
+            }
             if (!ctx) {
                 *stop = YES;
                 return;
             }
-        }
-        if (!ctx) {
-            *stop = YES;
-            return;
-        }
 
-        NSUInteger curGlyphTotal = lm.numberOfGlyphs;
-        if (curGlyphTotal == 0) {
-            *stop = YES;
-            return;
-        }
-
-        NSRange actualChars = NSMakeRange(NSNotFound, 0);
-        NSRange blockGlyphRange = [lm glyphRangeForCharacterRange:fullBlockCharRange
-                                             actualCharacterRange:&actualChars];
-        if (blockGlyphRange.location == NSNotFound || blockGlyphRange.length == 0 ||
-            blockGlyphRange.location >= curGlyphTotal) {
-            return;
-        }
-        if (NSMaxRange(blockGlyphRange) > curGlyphTotal) {
-            blockGlyphRange.length = curGlyphTotal - blockGlyphRange.location;
-        }
-
-        BOOL hasRect = NO;
-        CGFloat minX = 0.0, maxX = 0.0, minY = 0.0, maxY = 0.0;
-        NSUInteger g = blockGlyphRange.location;
-        NSUInteger gEnd = NSMaxRange(blockGlyphRange);
-        while (g < gEnd && g < curGlyphTotal) {
-            NSTextContainer *tc = [lm textContainerForGlyphAtIndex:g effectiveRange:NULL];
-            if (!tc) {
-                g++;
-                continue;
+            NSUInteger curGlyphTotal = lm.numberOfGlyphs;
+            if (curGlyphTotal == 0) {
+                *stop = YES;
+                return;
             }
-            NSRange lineGlyphs = NSMakeRange(NSNotFound, 0);
-            CGRect lineRect = [lm lineFragmentRectForGlyphAtIndex:g effectiveRange:&lineGlyphs];
-            CGRect usedRect = [lm lineFragmentUsedRectForGlyphAtIndex:g effectiveRange:NULL];
-            if (isfinite(lineRect.origin.x) && isfinite(lineRect.origin.y) &&
-                isfinite(lineRect.size.width) && lineRect.size.width > 1.0) {
-                CGFloat usedH = (isfinite(usedRect.size.height) && usedRect.size.height > 0.0)
-                    ? usedRect.size.height
-                    : lineRect.size.height;
-                CGFloat lx0 = origin.x + lineRect.origin.x;
-                CGFloat lx1 = lx0 + lineRect.size.width;
-                CGFloat ly0 = origin.y + lineRect.origin.y;
-                CGFloat ly1 = ly0 + usedH;
-                if (!hasRect) {
-                    minX = lx0; maxX = lx1; minY = ly0; maxY = ly1;
-                    hasRect = YES;
+
+            NSRange actualChars = NSMakeRange(NSNotFound, 0);
+            NSRange blockGlyphRange = [lm glyphRangeForCharacterRange:fullBlockCharRange
+                                                 actualCharacterRange:&actualChars];
+            if (blockGlyphRange.location == NSNotFound || blockGlyphRange.length == 0 ||
+                blockGlyphRange.location >= curGlyphTotal) {
+                return;
+            }
+            if (NSMaxRange(blockGlyphRange) > curGlyphTotal) {
+                blockGlyphRange.length = curGlyphTotal - blockGlyphRange.location;
+            }
+
+            BOOL hasRect = NO;
+            CGFloat minX = 0.0, maxX = 0.0, minY = 0.0, maxY = 0.0;
+            NSUInteger g = blockGlyphRange.location;
+            NSUInteger gEnd = NSMaxRange(blockGlyphRange);
+            while (g < gEnd && g < curGlyphTotal) {
+                NSTextContainer *tc = [lm textContainerForGlyphAtIndex:g effectiveRange:NULL];
+                if (!tc) {
+                    g++;
+                    continue;
+                }
+                NSRange lineGlyphs = NSMakeRange(NSNotFound, 0);
+                CGRect lineRect = [lm lineFragmentRectForGlyphAtIndex:g effectiveRange:&lineGlyphs];
+                CGRect usedRect = [lm lineFragmentUsedRectForGlyphAtIndex:g effectiveRange:NULL];
+                if (isfinite(lineRect.origin.x) && isfinite(lineRect.origin.y) &&
+                    isfinite(lineRect.size.width) && lineRect.size.width > 1.0) {
+                    CGFloat usedH = (isfinite(usedRect.size.height) && usedRect.size.height > 0.0)
+                        ? usedRect.size.height
+                        : lineRect.size.height;
+                    CGFloat lx0 = origin.x + lineRect.origin.x;
+                    CGFloat lx1 = lx0 + lineRect.size.width;
+                    CGFloat ly0 = origin.y + lineRect.origin.y;
+                    CGFloat ly1 = ly0 + usedH;
+                    if (!hasRect) {
+                        minX = lx0; maxX = lx1; minY = ly0; maxY = ly1;
+                        hasRect = YES;
+                    } else {
+                        if (lx0 < minX) minX = lx0;
+                        if (lx1 > maxX) maxX = lx1;
+                        if (ly0 < minY) minY = ly0;
+                        if (ly1 > maxY) maxY = ly1;
+                    }
+                }
+                if (lineGlyphs.location != NSNotFound && lineGlyphs.length > 0 && NSMaxRange(lineGlyphs) > g) {
+                    g = NSMaxRange(lineGlyphs);
                 } else {
-                    if (lx0 < minX) minX = lx0;
-                    if (lx1 > maxX) maxX = lx1;
-                    if (ly0 < minY) minY = ly0;
-                    if (ly1 > maxY) maxY = ly1;
+                    g++;
                 }
             }
-            if (lineGlyphs.location != NSNotFound && lineGlyphs.length > 0 && NSMaxRange(lineGlyphs) > g) {
-                g = NSMaxRange(lineGlyphs);
-            } else {
-                g++;
+
+            if (!hasRect || maxX <= minX + 4.0 || maxY <= minY) {
+                return;
             }
-        }
 
-        if (!hasRect || maxX <= minX + 4.0 || maxY <= minY) {
-            return;
-        }
+            NSDictionary *meta = (NSDictionary *)fullVal;
+            id rawLang = meta[@"lang"];
+            NSString *lang = ([rawLang isKindOfClass:[NSString class]]) ? (NSString *)rawLang : @"";
+            BOOL isLightText = [meta[@"isLightText"] boolValue];
 
-        id rawLang = ((NSDictionary *)fullVal)[@"lang"];
-        NSString *lang = ([rawLang isKindOfClass:[NSString class]]) ? (NSString *)rawLang : @"";
-        CGFloat topPad = (lang.length > 0) ? 14.0 : 8.0;
-        CGFloat bottomPad = 8.0;
-        CGFloat cardTop = minY - topPad;
-        if (cardTop < origin.y) {
-            cardTop = origin.y;
-        }
-        CGRect cardRect = CGRectMake(minX, cardTop, maxX - minX, (maxY + bottomPad) - cardTop);
-        if (!isfinite(cardRect.origin.x) || !isfinite(cardRect.origin.y) ||
-            !isfinite(cardRect.size.width) || !isfinite(cardRect.size.height) ||
-            cardRect.size.width <= 4.0 || cardRect.size.height <= 4.0) {
-            return;
-        }
+            /* Symmetric compact 4pt top/bottom padding keeps card clear of neighboring lines */
+            CGFloat topPad = 4.0;
+            CGFloat bottomPad = 4.0;
+            CGFloat cardTop = minY - topPad;
+            if (cardTop < origin.y) {
+                cardTop = origin.y;
+            }
+            CGRect cardRect = CGRectMake(minX, cardTop, maxX - minX, (maxY + bottomPad) - cardTop);
+            if (!isfinite(cardRect.origin.x) || !isfinite(cardRect.origin.y) ||
+                !isfinite(cardRect.size.width) || !isfinite(cardRect.size.height) ||
+                cardRect.size.width <= 4.0 || cardRect.size.height <= 4.0) {
+                return;
+            }
 
-        CGContextSaveGState(ctx);
-        AirAddRoundedRectPath(ctx, cardRect, 8.0);
-        CGContextSetRGBFillColor(ctx, 28.0 / 255.0, 30.0 / 255.0, 43.0 / 255.0, 1.0);
-        CGContextFillPath(ctx);
+            CGContextSaveGState(ctx);
+            AirAddRoundedRectPath(ctx, cardRect, 6.0);
+            if (isLightText) {
+                CGContextSetRGBFillColor(ctx, 1.0, 1.0, 1.0, 0.18);
+            } else {
+                CGContextSetRGBFillColor(ctx, 0.0, 0.0, 0.0, 0.065);
+            }
+            CGContextFillPath(ctx);
 
-        CGRect strokeRect = CGRectInset(cardRect, 0.25, 0.25);
-        AirAddRoundedRectPath(ctx, strokeRect, 8.0);
-        CGContextSetRGBStrokeColor(ctx, 1.0, 1.0, 1.0, 0.08);
-        CGContextSetLineWidth(ctx, 0.5);
-        CGContextStrokePath(ctx);
-        CGContextRestoreGState(ctx);
+            CGRect strokeRect = CGRectInset(cardRect, 0.25, 0.25);
+            AirAddRoundedRectPath(ctx, strokeRect, 6.0);
+            if (isLightText) {
+                CGContextSetRGBStrokeColor(ctx, 1.0, 1.0, 1.0, 0.28);
+            } else {
+                CGContextSetRGBStrokeColor(ctx, 0.0, 0.0, 0.0, 0.12);
+            }
+            CGContextSetLineWidth(ctx, 0.5);
+            CGContextStrokePath(ctx);
+            CGContextRestoreGState(ctx);
 
-        if (lang.length > 0) {
-            AirDrawCodeBlockLangBadge(ctx, lang, cardRect);
-        }
-    }];
+            if (lang.length > 0) {
+                AirDrawCodeBlockLangBadge(ctx, lang, cardRect, minY, isLightText);
+            }
+        }];
+    } @catch (NSException *ex) {
+        AirRichTextLogException("AirDrawCodeBlockCardsInGlyphRange", ex);
+    }
 }
 
 static void AirDestroyActiveDrawStack(void *ptr) {
@@ -377,267 +400,303 @@ static void AirDrawMathAttachmentsInGlyphRange(NSLayoutManager *lm,
         return;
     }
 
-    NSTextStorage *ts = lm.textStorage;
-    if (!ts || ts.length == 0) {
-        return;
-    }
-
-    /* Fast path: non-attachment text (contact list, nav titles, plain messages) never touches glyph APIs */
-    NSString *rawStr = ts.string;
-    if (![rawStr isKindOfClass:[NSString class]] ||
-        rawStr.length == 0 ||
-        [rawStr rangeOfString:@"\uFFFC"].location == NSNotFound) {
-        return;
-    }
-
-    NSArray *containers = lm.textContainers;
-    if (![containers isKindOfClass:[NSArray class]] || containers.count == 0) {
-        return;
-    }
-
-    NSUInteger totalGlyphs = lm.numberOfGlyphs;
-    if (totalGlyphs == 0 || glyphsToShow.location >= totalGlyphs) {
-        return;
-    }
-    NSRange clampedGlyphs = glyphsToShow;
-    if (NSMaxRange(clampedGlyphs) > totalGlyphs) {
-        clampedGlyphs.length = totalGlyphs - clampedGlyphs.location;
-    }
-    if (clampedGlyphs.length == 0) {
-        return;
-    }
-
-    NSRange actualGlyphRange = NSMakeRange(NSNotFound, 0);
-    NSRange charRange = [lm characterRangeForGlyphRange:clampedGlyphs actualGlyphRange:&actualGlyphRange];
-    if (charRange.location == NSNotFound || charRange.length == 0 || charRange.location >= ts.length) {
-        return;
-    }
-    NSUInteger safeStrLen = MIN(ts.length, rawStr.length);
-    NSRange clampedCharRange = NSIntersectionRange(charRange, NSMakeRange(0, safeStrLen));
-    if (clampedCharRange.length == 0) {
-        return;
-    }
-
-    __block CGContextRef ctx = NULL;
-    __block BOOL checkedCtx = NO;
-    __block BOOL ctxValid = NO;
-    __block CGAffineTransform ctxCTM = CGAffineTransformIdentity;
-    __block NSUInteger drawnInCall = 0;
-
-    [ts enumerateAttribute:NSAttachmentAttributeName
-                   inRange:clampedCharRange
-                   options:0
-                usingBlock:^(id value, NSRange attrRange, BOOL *stop) {
-        if (![value isKindOfClass:[AirMathAttachment class]]) {
-            return;
-        }
-        AirMathAttachment *attachment = (AirMathAttachment *)value;
-        MTMathListDisplay *display = attachment.mathDisplay;
-        if (!display) {
+    @try {
+        NSTextStorage *ts = lm.textStorage;
+        if (!ts || ts.length == 0) {
             return;
         }
 
-        if (!checkedCtx) {
-            checkedCtx = YES;
-            ctx = UIGraphicsGetCurrentContext();
-            if (!ctx) {
-                pthread_mutex_lock(&gDrawingMutex);
-                gDrawingStats.skippedNilContext++;
-                NSUInteger nilCount = gDrawingStats.skippedNilContext;
-                pthread_mutex_unlock(&gDrawingMutex);
-                if (nilCount <= 12 || (nilCount % 50) == 0) {
-                    AirRichTextDiagLog(AIR_LOG_TAG_MATH_DRAW,
-                                       @"skip draw: nil CGContext lm=%@ state=%s glyphRange=(%lu,%lu) origin=(%.2f,%.2f)",
-                                       NSStringFromClass([lm class]),
-                                       AirLayoutManagerDrawStateName(lmState),
-                                       (unsigned long)clampedGlyphs.location,
-                                       (unsigned long)clampedGlyphs.length,
-                                       (double)origin.x,
-                                       (double)origin.y);
+        /* Fast path: non-attachment text (contact list, nav titles, plain messages) never touches glyph APIs */
+        NSString *rawStr = ts.string;
+        if (![rawStr isKindOfClass:[NSString class]] ||
+            rawStr.length == 0 ||
+            [rawStr rangeOfString:@"\uFFFC"].location == NSNotFound) {
+            return;
+        }
+
+        NSArray *containers = lm.textContainers;
+        if (![containers isKindOfClass:[NSArray class]] || containers.count == 0) {
+            return;
+        }
+
+        NSUInteger totalGlyphs = lm.numberOfGlyphs;
+        if (totalGlyphs == 0 || glyphsToShow.location >= totalGlyphs) {
+            return;
+        }
+        NSRange clampedGlyphs = glyphsToShow;
+        if (NSMaxRange(clampedGlyphs) > totalGlyphs) {
+            clampedGlyphs.length = totalGlyphs - clampedGlyphs.location;
+        }
+        if (clampedGlyphs.length == 0) {
+            return;
+        }
+
+        NSRange actualGlyphRange = NSMakeRange(NSNotFound, 0);
+        NSRange charRange = [lm characterRangeForGlyphRange:clampedGlyphs actualGlyphRange:&actualGlyphRange];
+        if (charRange.location == NSNotFound || charRange.length == 0 || charRange.location >= ts.length) {
+            return;
+        }
+        NSUInteger safeStrLen = MIN(ts.length, rawStr.length);
+        NSRange clampedCharRange = NSIntersectionRange(charRange, NSMakeRange(0, safeStrLen));
+        if (clampedCharRange.length == 0) {
+            return;
+        }
+
+        __block CGContextRef ctx = NULL;
+        __block BOOL checkedCtx = NO;
+        __block BOOL ctxValid = NO;
+        __block CGAffineTransform ctxCTM = CGAffineTransformIdentity;
+        __block NSUInteger drawnInCall = 0;
+
+        [ts enumerateAttribute:NSAttachmentAttributeName
+                       inRange:clampedCharRange
+                       options:0
+                    usingBlock:^(id value, NSRange attrRange, BOOL *stop) {
+            if (![value isKindOfClass:[AirMathAttachment class]]) {
+                return;
+            }
+            AirMathAttachment *attachment = (AirMathAttachment *)value;
+            MTMathListDisplay *display = attachment.mathDisplay;
+            if (!display) {
+                return;
+            }
+
+            if (!checkedCtx) {
+                checkedCtx = YES;
+                ctx = UIGraphicsGetCurrentContext();
+                if (!ctx) {
+                    pthread_mutex_lock(&gDrawingMutex);
+                    gDrawingStats.skippedNilContext++;
+                    NSUInteger nilCount = gDrawingStats.skippedNilContext;
+                    pthread_mutex_unlock(&gDrawingMutex);
+                    if (nilCount <= 12 || (nilCount % 50) == 0) {
+                        AirRichTextDiagLog(AIR_LOG_TAG_MATH_DRAW,
+                                           @"skip draw: nil CGContext lm=%@ state=%s glyphRange=(%lu,%lu) origin=(%.2f,%.2f)",
+                                           NSStringFromClass([lm class]),
+                                           AirLayoutManagerDrawStateName(lmState),
+                                           (unsigned long)clampedGlyphs.location,
+                                           (unsigned long)clampedGlyphs.length,
+                                           (double)origin.x,
+                                           (double)origin.y);
+                    }
+                    *stop = YES;
+                    return;
                 }
+                ctxCTM = CGContextGetCTM(ctx);
+                CGFloat det = ctxCTM.a * ctxCTM.d - ctxCTM.b * ctxCTM.c;
+                ctxValid = isfinite(ctxCTM.a) && isfinite(ctxCTM.b) &&
+                           isfinite(ctxCTM.c) && isfinite(ctxCTM.d) &&
+                           isfinite(ctxCTM.tx) && isfinite(ctxCTM.ty) &&
+                           fabs(det) > 1e-8;
+                if (!ctxValid) {
+                    pthread_mutex_lock(&gDrawingMutex);
+                    gDrawingStats.skippedNilContext++;
+                    NSUInteger nilCount = gDrawingStats.skippedNilContext;
+                    pthread_mutex_unlock(&gDrawingMutex);
+                    if (nilCount <= 12 || (nilCount % 50) == 0) {
+                        AirRichTextDiagLog(AIR_LOG_TAG_MATH_DRAW,
+                                           @"skip draw: invalid CTM lm=%@ state=%s glyphRange=(%lu,%lu)",
+                                           NSStringFromClass([lm class]),
+                                           AirLayoutManagerDrawStateName(lmState),
+                                           (unsigned long)clampedGlyphs.location,
+                                           (unsigned long)clampedGlyphs.length);
+                    }
+                    *stop = YES;
+                    return;
+                }
+            }
+            if (!ctx || !ctxValid) {
                 *stop = YES;
                 return;
             }
-            ctxCTM = CGContextGetCTM(ctx);
-            CGFloat det = ctxCTM.a * ctxCTM.d - ctxCTM.b * ctxCTM.c;
-            ctxValid = isfinite(ctxCTM.a) && isfinite(ctxCTM.b) &&
-                       isfinite(ctxCTM.c) && isfinite(ctxCTM.d) &&
-                       isfinite(ctxCTM.tx) && isfinite(ctxCTM.ty) &&
-                       fabs(det) > 1e-8;
-            if (!ctxValid) {
-                pthread_mutex_lock(&gDrawingMutex);
-                gDrawingStats.skippedNilContext++;
-                NSUInteger nilCount = gDrawingStats.skippedNilContext;
-                pthread_mutex_unlock(&gDrawingMutex);
-                if (nilCount <= 12 || (nilCount % 50) == 0) {
-                    AirRichTextDiagLog(AIR_LOG_TAG_MATH_DRAW,
-                                       @"skip draw: invalid CTM lm=%@ state=%s glyphRange=(%lu,%lu)",
-                                       NSStringFromClass([lm class]),
-                                       AirLayoutManagerDrawStateName(lmState),
-                                       (unsigned long)clampedGlyphs.location,
-                                       (unsigned long)clampedGlyphs.length);
+
+            NSUInteger curStrLen = MIN(ts.length, ts.string.length);
+            NSUInteger attrEnd = MIN(NSMaxRange(attrRange), curStrLen);
+            for (NSUInteger charIdx = attrRange.location; charIdx < attrEnd; charIdx++) {
+                if ([ts.string characterAtIndex:charIdx] != (unichar)NSAttachmentCharacter) {
+                    continue;
                 }
-                *stop = YES;
-                return;
-            }
-        }
-        if (!ctx || !ctxValid) {
-            *stop = YES;
-            return;
-        }
 
-        NSUInteger curStrLen = MIN(ts.length, ts.string.length);
-        NSUInteger attrEnd = MIN(NSMaxRange(attrRange), curStrLen);
-        for (NSUInteger charIdx = attrRange.location; charIdx < attrEnd; charIdx++) {
-            if ([ts.string characterAtIndex:charIdx] != (unichar)NSAttachmentCharacter) {
-                continue;
-            }
+                NSUInteger curGlyphTotal = lm.numberOfGlyphs;
+                if (curGlyphTotal == 0) {
+                    break;
+                }
 
-            NSUInteger curGlyphTotal = lm.numberOfGlyphs;
-            if (curGlyphTotal == 0) {
-                break;
-            }
+                NSRange singleCharRange = NSMakeRange(charIdx, 1);
+                NSRange actualCharRange = NSMakeRange(NSNotFound, 0);
+                NSRange attGlyphRange = [lm glyphRangeForCharacterRange:singleCharRange
+                                                   actualCharacterRange:&actualCharRange];
+                if (attGlyphRange.location == NSNotFound || attGlyphRange.length == 0) {
+                    continue;
+                }
 
-            NSRange singleCharRange = NSMakeRange(charIdx, 1);
-            NSRange actualCharRange = NSMakeRange(NSNotFound, 0);
-            NSRange attGlyphRange = [lm glyphRangeForCharacterRange:singleCharRange
-                                               actualCharacterRange:&actualCharRange];
-            if (attGlyphRange.location == NSNotFound || attGlyphRange.length == 0) {
-                continue;
-            }
+                NSUInteger glyphIdx = attGlyphRange.location;
+                if (glyphIdx >= curGlyphTotal) {
+                    continue;
+                }
+                BOOL notShown = [lm notShownAttributeForGlyphAtIndex:glyphIdx];
+                if (!air_math_drawing_should_render_glyph((size_t)glyphIdx,
+                                                          (size_t)curGlyphTotal,
+                                                          (size_t)clampedGlyphs.location,
+                                                          (size_t)clampedGlyphs.length,
+                                                          display != nil,
+                                                          notShown ? true : false)) {
+                    continue;
+                }
 
-            NSUInteger glyphIdx = attGlyphRange.location;
-            if (glyphIdx >= curGlyphTotal) {
-                continue;
-            }
-            BOOL notShown = [lm notShownAttributeForGlyphAtIndex:glyphIdx];
-            if (!air_math_drawing_should_render_glyph((size_t)glyphIdx,
-                                                      (size_t)curGlyphTotal,
-                                                      (size_t)clampedGlyphs.location,
-                                                      (size_t)clampedGlyphs.length,
-                                                      display != nil,
-                                                      notShown ? true : false)) {
-                continue;
-            }
+                NSTextContainer *container = [lm textContainerForGlyphAtIndex:glyphIdx effectiveRange:NULL];
+                if (!container) {
+                    continue;
+                }
+                NSRange lineGlyphRange = NSMakeRange(NSNotFound, 0);
+                CGRect lineFragRect = [lm lineFragmentRectForGlyphAtIndex:glyphIdx effectiveRange:&lineGlyphRange];
+                CGRect usedFragRect = [lm lineFragmentUsedRectForGlyphAtIndex:glyphIdx effectiveRange:NULL];
+                CGPoint glyphLoc = [lm locationForGlyphAtIndex:glyphIdx];
 
-            NSTextContainer *container = [lm textContainerForGlyphAtIndex:glyphIdx effectiveRange:NULL];
-            if (!container) {
-                continue;
-            }
-            NSRange lineGlyphRange = NSMakeRange(NSNotFound, 0);
-            CGRect lineFragRect = [lm lineFragmentRectForGlyphAtIndex:glyphIdx effectiveRange:&lineGlyphRange];
-            CGRect usedFragRect = [lm lineFragmentUsedRectForGlyphAtIndex:glyphIdx effectiveRange:NULL];
-            CGPoint glyphLoc = [lm locationForGlyphAtIndex:glyphIdx];
+                if (!isfinite(lineFragRect.origin.x) || !isfinite(lineFragRect.origin.y) ||
+                    !isfinite(glyphLoc.x) || !isfinite(glyphLoc.y)) {
+                    continue;
+                }
 
-            if (!isfinite(lineFragRect.origin.x) || !isfinite(lineFragRect.origin.y) ||
-                !isfinite(glyphLoc.x) || !isfinite(glyphLoc.y)) {
-                continue;
-            }
+                double usedLineH = (isfinite(usedFragRect.size.height) && usedFragRect.size.height > 0.0)
+                    ? (double)usedFragRect.size.height
+                    : (double)lineFragRect.size.height;
+                double lineTop = (double)origin.y + (double)lineFragRect.origin.y;
+                BOOL isDisplayMode = (attachment.displayMode == AIR_MATH_MODE_DISPLAY);
+                CGFloat baselineX = origin.x + lineFragRect.origin.x + glyphLoc.x;
+                CGFloat baselineY = 0.0;
+                double peerTextBaselineY = 0.0;
 
-            double usedLineH = (isfinite(usedFragRect.size.height) && usedFragRect.size.height > 0.0)
-                ? (double)usedFragRect.size.height
-                : (double)lineFragRect.size.height;
-            double lineTop = (double)origin.y + (double)lineFragRect.origin.y;
-            BOOL isDisplayMode = (attachment.displayMode == AIR_MATH_MODE_DISPLAY);
-            CGFloat baselineX = origin.x + lineFragRect.origin.x + glyphLoc.x;
-            CGFloat baselineY = (CGFloat)air_math_compute_clamped_baseline_y(lineTop,
+                if (isDisplayMode) {
+                    baselineY = (CGFloat)air_math_compute_clamped_baseline_y(lineTop,
                                                                              usedLineH,
                                                                              (double)glyphLoc.y,
                                                                              (double)attachment.mathAscent,
                                                                              (double)attachment.mathDescent,
-                                                                             isDisplayMode ? true : false);
-            if (!isfinite(baselineX) || !isfinite(baselineY)) {
-                continue;
+                                                                             true);
+                } else {
+                    if (lineGlyphRange.location != NSNotFound && lineGlyphRange.length > 0) {
+                        NSUInteger lineGEnd = MIN(NSMaxRange(lineGlyphRange), curGlyphTotal);
+                        for (NSUInteger pg = lineGlyphRange.location; pg < lineGEnd; pg++) {
+                            if (pg == glyphIdx) continue;
+                            NSUInteger pChar = [lm characterIndexForGlyphAtIndex:pg];
+                            if (pChar >= curStrLen) continue;
+                            unichar ch = [ts.string characterAtIndex:pChar];
+                            if (ch == (unichar)NSAttachmentCharacter ||
+                                ch == '\n' || ch == '\r' || ch == ' ' || ch == '\t') {
+                                continue;
+                            }
+                            CGPoint pLoc = [lm locationForGlyphAtIndex:pg];
+                            if (isfinite(pLoc.y) && pLoc.y > 0.01) {
+                                peerTextBaselineY = (double)pLoc.y;
+                                break;
+                            }
+                        }
+                    }
+                    baselineY = (CGFloat)air_math_compute_inline_aligned_baseline_y(lineTop,
+                                                                                    usedLineH,
+                                                                                    peerTextBaselineY,
+                                                                                    (double)glyphLoc.y,
+                                                                                    (double)attachment.mathAscent,
+                                                                                    (double)attachment.mathDescent);
+                }
+
+                if (!isfinite(baselineX) || !isfinite(baselineY)) {
+                    continue;
+                }
+
+                CGAffineTransform savedTextMatrix = CGContextGetTextMatrix(ctx);
+                CGPoint savedTextPosition = CGContextGetTextPosition(ctx);
+                CGContextSaveGState(ctx);
+
+                CGContextTranslateCTM(ctx, baselineX, baselineY);
+                CGContextScaleCTM(ctx, 1.0, -1.0);
+
+                CGFloat scale = attachment.mathScale;
+                if (isfinite(scale) && scale > 0.0 && fabs(scale - 1.0) > 1e-4) {
+                    CGContextScaleCTM(ctx, scale, scale);
+                }
+
+                /* Keep cached display.position untouched; compensate locally in CTM if non-zero */
+                CGPoint displayPos = display.position;
+                if (isfinite(displayPos.x) && isfinite(displayPos.y) &&
+                    (fabs(displayPos.x) > 1e-4 || fabs(displayPos.y) > 1e-4)) {
+                    CGContextTranslateCTM(ctx, -displayPos.x, -displayPos.y);
+                }
+
+                UIColor *drawColor = attachment.textColor ?: [UIColor blackColor];
+                if (drawColor) {
+                    CGContextSetFillColorWithColor(ctx, drawColor.CGColor);
+                    CGContextSetStrokeColorWithColor(ctx, drawColor.CGColor);
+                }
+
+                CGContextSetTextMatrix(ctx, CGAffineTransformIdentity);
+                CGContextSetTextPosition(ctx, 0.0, 0.0);
+
+                [display draw:ctx];
+
+                CGContextRestoreGState(ctx);
+                CGContextSetTextMatrix(ctx, savedTextMatrix);
+                CGContextSetTextPosition(ctx, savedTextPosition.x, savedTextPosition.y);
+
+                drawnInCall++;
+                pthread_mutex_lock(&gDrawingMutex);
+                gDrawingStats.mathAttachmentsDrawn++;
+                NSUInteger totalHits = gDrawingStats.mathAttachmentsDrawn;
+                pthread_mutex_unlock(&gDrawingMutex);
+
+                if (AirRichTextDiagnosticsEnabled() && (totalHits <= 24 || (totalHits % 50) == 0)) {
+                    CGRect glyphBoundsRect = [lm boundingRectForGlyphRange:attGlyphRange inTextContainer:container];
+                    AirRichTextDiagLog(AIR_LOG_TAG_MATH_DRAW,
+                                       @"draw hit=%lu lm=%@ state=%s disp=%d notShown=%d subDisplays=%lu lineFrag=(%.2f,%.2f,%.2f,%.2f) usedH=%.2f peerY=%.2f glyphLoc=(%.2f,%.2f) a=%.2f d=%.2f bounds=(%.2f,%.2f,%.2f,%.2f) baseline=(%.2f,%.2f) scale=%.3f ctm=[%.2f,%.2f,%.2f,%.2f,%.1f,%.1f]",
+                                       (unsigned long)totalHits,
+                                       NSStringFromClass([lm class]),
+                                       AirLayoutManagerDrawStateName(lmState),
+                                       isDisplayMode ? 1 : 0,
+                                       notShown ? 1 : 0,
+                                       (unsigned long)display.subDisplays.count,
+                                       (double)lineFragRect.origin.x,
+                                       (double)lineFragRect.origin.y,
+                                       (double)lineFragRect.size.width,
+                                       (double)lineFragRect.size.height,
+                                       usedLineH,
+                                       peerTextBaselineY,
+                                       (double)glyphLoc.x,
+                                       (double)glyphLoc.y,
+                                       (double)attachment.mathAscent,
+                                       (double)attachment.mathDescent,
+                                       (double)glyphBoundsRect.origin.x,
+                                       (double)glyphBoundsRect.origin.y,
+                                       (double)glyphBoundsRect.size.width,
+                                       (double)glyphBoundsRect.size.height,
+                                       (double)baselineX,
+                                       (double)baselineY,
+                                       (double)scale,
+                                       (double)ctxCTM.a, (double)ctxCTM.b,
+                                       (double)ctxCTM.c, (double)ctxCTM.d,
+                                       (double)ctxCTM.tx, (double)ctxCTM.ty);
+                }
             }
+        }];
 
-            CGAffineTransform savedTextMatrix = CGContextGetTextMatrix(ctx);
-            CGPoint savedTextPosition = CGContextGetTextPosition(ctx);
-            CGContextSaveGState(ctx);
-
-            CGContextTranslateCTM(ctx, baselineX, baselineY);
-            CGContextScaleCTM(ctx, 1.0, -1.0);
-
-            CGFloat scale = attachment.mathScale;
-            if (isfinite(scale) && scale > 0.0 && fabs(scale - 1.0) > 1e-4) {
-                CGContextScaleCTM(ctx, scale, scale);
-            }
-
-            /* Keep cached display.position untouched; compensate locally in CTM if non-zero */
-            CGPoint displayPos = display.position;
-            if (isfinite(displayPos.x) && isfinite(displayPos.y) &&
-                (fabs(displayPos.x) > 1e-4 || fabs(displayPos.y) > 1e-4)) {
-                CGContextTranslateCTM(ctx, -displayPos.x, -displayPos.y);
-            }
-
-            UIColor *drawColor = attachment.textColor ?: [UIColor blackColor];
-            if (drawColor) {
-                CGContextSetFillColorWithColor(ctx, drawColor.CGColor);
-                CGContextSetStrokeColorWithColor(ctx, drawColor.CGColor);
-            }
-
-            CGContextSetTextMatrix(ctx, CGAffineTransformIdentity);
-            CGContextSetTextPosition(ctx, 0.0, 0.0);
-
-            [display draw:ctx];
-
-            CGContextRestoreGState(ctx);
-            CGContextSetTextMatrix(ctx, savedTextMatrix);
-            CGContextSetTextPosition(ctx, savedTextPosition.x, savedTextPosition.y);
-
-            drawnInCall++;
+        if (drawnInCall > 0) {
             pthread_mutex_lock(&gDrawingMutex);
-            gDrawingStats.mathAttachmentsDrawn++;
-            NSUInteger totalHits = gDrawingStats.mathAttachmentsDrawn;
+            NSUInteger calls = gDrawingStats.drawCalls;
             pthread_mutex_unlock(&gDrawingMutex);
-
-            if (AirRichTextDiagnosticsEnabled() && (totalHits <= 24 || (totalHits % 50) == 0)) {
-                CGRect glyphBoundsRect = [lm boundingRectForGlyphRange:attGlyphRange inTextContainer:container];
+            if (calls <= 16 || (calls % 50) == 0) {
                 AirRichTextDiagLog(AIR_LOG_TAG_MATH_DRAW,
-                                   @"draw hit=%lu lm=%@ state=%s disp=%d notShown=%d subDisplays=%lu lineFrag=(%.2f,%.2f,%.2f,%.2f) usedH=%.2f glyphLoc=(%.2f,%.2f) a=%.2f d=%.2f bounds=(%.2f,%.2f,%.2f,%.2f) baseline=(%.2f,%.2f) scale=%.3f ctm=[%.2f,%.2f,%.2f,%.2f,%.1f,%.1f]",
-                                   (unsigned long)totalHits,
+                                   @"frame complete lm=%@ state=%s drawnInCall=%lu requestedGlyphs=(%lu,%lu) mappedChars=(%lu,%lu)",
                                    NSStringFromClass([lm class]),
                                    AirLayoutManagerDrawStateName(lmState),
-                                   isDisplayMode ? 1 : 0,
-                                   notShown ? 1 : 0,
-                                   (unsigned long)display.subDisplays.count,
-                                   (double)lineFragRect.origin.x,
-                                   (double)lineFragRect.origin.y,
-                                   (double)lineFragRect.size.width,
-                                   (double)lineFragRect.size.height,
-                                   usedLineH,
-                                   (double)glyphLoc.x,
-                                   (double)glyphLoc.y,
-                                   (double)attachment.mathAscent,
-                                   (double)attachment.mathDescent,
-                                   (double)glyphBoundsRect.origin.x,
-                                   (double)glyphBoundsRect.origin.y,
-                                   (double)glyphBoundsRect.size.width,
-                                   (double)glyphBoundsRect.size.height,
-                                   (double)baselineX,
-                                   (double)baselineY,
-                                   (double)scale,
-                                   (double)ctxCTM.a, (double)ctxCTM.b,
-                                   (double)ctxCTM.c, (double)ctxCTM.d,
-                                   (double)ctxCTM.tx, (double)ctxCTM.ty);
+                                   (unsigned long)drawnInCall,
+                                   (unsigned long)clampedGlyphs.location,
+                                   (unsigned long)clampedGlyphs.length,
+                                   (unsigned long)clampedCharRange.location,
+                                   (unsigned long)clampedCharRange.length);
             }
         }
-    }];
-
-    if (drawnInCall > 0) {
-        pthread_mutex_lock(&gDrawingMutex);
-        NSUInteger calls = gDrawingStats.drawCalls;
-        pthread_mutex_unlock(&gDrawingMutex);
-        if (calls <= 16 || (calls % 50) == 0) {
-            AirRichTextDiagLog(AIR_LOG_TAG_MATH_DRAW,
-                               @"frame complete lm=%@ state=%s drawnInCall=%lu requestedGlyphs=(%lu,%lu) mappedChars=(%lu,%lu)",
-                               NSStringFromClass([lm class]),
-                               AirLayoutManagerDrawStateName(lmState),
-                               (unsigned long)drawnInCall,
-                               (unsigned long)clampedGlyphs.location,
-                               (unsigned long)clampedGlyphs.length,
-                               (unsigned long)clampedCharRange.location,
-                               (unsigned long)clampedCharRange.length);
-        }
+    } @catch (NSException *ex) {
+        AirRichTextLogException("AirDrawMathAttachmentsInGlyphRange", ex);
     }
 }
 
@@ -685,11 +744,16 @@ static void AirHandleDrawGlyphsSlot(NSUInteger slotIndex,
     pthread_mutex_unlock(&gDrawingMutex);
 
     BOOL pushed = AirActiveDrawStackPush(stack, self);
-    AirDrawCodeBlockCardsInGlyphRange((NSLayoutManager *)self, glyphsToShow, origin);
-    origImp(self, _cmd, glyphsToShow, origin);
-    AirDrawMathAttachmentsInGlyphRange((NSLayoutManager *)self, glyphsToShow, origin, lmState);
-    if (pushed) {
-        AirActiveDrawStackPop(stack);
+    @try {
+        AirDrawCodeBlockCardsInGlyphRange((NSLayoutManager *)self, glyphsToShow, origin);
+        origImp(self, _cmd, glyphsToShow, origin);
+        AirDrawMathAttachmentsInGlyphRange((NSLayoutManager *)self, glyphsToShow, origin, lmState);
+    } @catch (NSException *ex) {
+        AirRichTextLogException("AirHandleDrawGlyphsSlot", ex);
+    } @finally {
+        if (pushed) {
+            AirActiveDrawStackPop(stack);
+        }
     }
 }
 

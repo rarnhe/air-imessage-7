@@ -114,6 +114,13 @@ void AirRichTextDiagLog(const char *tag, NSString *format, ...) {
     MsgHookLog([NSString stringWithFormat:@"%s %@", safeTag, body]);
 }
 
+void AirRichTextLogException(const char *where, NSException *exception) {
+    const char *loc = (where && where[0] != '\0') ? where : "unknown";
+    NSString *name = exception ? (exception.name ?: @"") : @"";
+    NSString *reason = exception ? (exception.reason ?: @"") : @"";
+    MsgHookLog([NSString stringWithFormat:@"[RichText:EXC] where=%s name=%@ reason=%@", loc, name, reason]);
+}
+
 BOOL AirRichTextColorIsLight(UIColor *color, BOOL fallbackLight) {
     if (![color isKindOfClass:[UIColor class]]) return fallbackLight;
     CGFloat r = 0.0f, g = 0.0f, b = 0.0f, a = 1.0f;

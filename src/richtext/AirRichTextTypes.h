@@ -11,7 +11,7 @@
 extern "C" {
 #endif
 
-#define AIR_RICHTEXT_RENDER_VERSION 2u
+#define AIR_RICHTEXT_RENDER_VERSION 3u
 
 #define AIR_MATH_FONTS_DIR APP_RUNTIME_DIR "/fonts"
 #define AIR_MATH_DEFAULT_FONT_NAME "latinmodern-math"
@@ -155,6 +155,7 @@ extern BOOL AirRichTextIsEnabled(void);
 extern BOOL AirRichTextDiagnosticsEnabled(void);
 extern void AirRichTextSetDiagnosticsEnabled(BOOL enabled);
 extern void AirRichTextDiagLog(const char *tag, NSString *format, ...) NS_FORMAT_FUNCTION(2, 3);
+extern void AirRichTextLogException(const char *where, NSException *exception);
 extern BOOL AirRichTextColorIsLight(UIColor *color, BOOL fallbackLight);
 
 @interface AirRichTextRenderContext : NSObject <NSCopying>

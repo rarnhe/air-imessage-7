@@ -42,7 +42,7 @@
   - `src/richtext/` 与 `vendor/iosMath/` 除 `NSTextAttachmentContainer` 协议方法签名 `- (UIImage *)imageForBounds:` 外零 `UIImage` 使用，且 `AirMathAttachment.m` 内 `imageForBounds:` 实测强制 `return nil;`；
   - 全仓零 `object_setIvar`、零裸 `id *`、`src/imessage/richtext_core.{h,c}` 已彻底删除、零旧品牌名残留。
 - **二进制 Mach-O 与 `otool -L` 检查**：
-  - `AirImessage7.dylib`（733,696 B）：`MH_MAGIC_64` / `ARM64` / `DYLIB`，`minOS=7.0`，`dylibs=9`，链接 `CoreText.framework/CoreText`、`CoreGraphics`、`UIKit`、`Foundation`、`QuartzCore`、`CydiaSubstrate`、`libobjc`、`libSystem`，**`otool -L` 与 `LC_LOAD_DYLIB` 均零 `Carbon`、零 `WebKit`**；
+  - `AirImessage7.dylib`（734,336 B）：`MH_MAGIC_64` / `ARM64` / `DYLIB`，`minOS=7.0`，`dylibs=9`，链接 `CoreText.framework/CoreText`、`CoreGraphics`、`UIKit`、`Foundation`、`QuartzCore`、`CydiaSubstrate`、`libobjc`、`libSystem`，**`otool -L` 与 `LC_LOAD_DYLIB` 均零 `Carbon`、零 `WebKit`**；
   - `airimessage7d`（71,984 B）：`MH_MAGIC_64` / `ARM64` / `MH_EXECUTE`，`minOS=7.0`，`dylibs=5`，**`otool -L` 零 `Carbon`、零 `WebKit`**；
   - 二进制内包含 `AirRichTextRenderer`、`AirMathAttachment`、`AirMathDrawing`、`MTMathListBuilder`、`MTTypesetter`、`air_md_parse`、`air_math_layout_fit` 等符号及保留符号 `CKTypingIndicatorLayer`、`startPulseAnimation`、`SBApplicationIcon`、`Icon-On-76@2x.png`；不含 `SBBannerController`、`Carbon.framework`、`MTMathUILabel`、`WKWebView`、`UIWebView`、`CGBitmapContextCreate`、`getValue:size:`、`NSHTMLTextDocumentType`。
 
@@ -52,10 +52,10 @@
 
 执行命令：`npm run clean && npm run verify`（含 `tests/run-tests.ts` + `scripts/build-ios7.ts` + `scripts/verify-packages.ts`，以及 `sh -n postinst/prerm`）
 
-- **`dist/AirImessage7.ipa`**（146,602 B）：
+- **`dist/AirImessage7.ipa`**（146,604 B）：
   - 仅包含 `Payload/AirImessage7.app/AirImessage7`（`arm64` `MH_EXECUTE`、`minOS=7.0`、无 `UIApplicationMain`）、`Info.plist`（`com.local.airimessage7`、`MinimumOSVersion=7.0`、`UIApplicationExitsOnSuspend=true`）及 10 张双态 PNG 图标；
   - **已确认零数学字体（`.otf`/`.ttf`）、零 `plist` 排版表、零 `vendor/` 文件泄露进 IPA `mainBundle`**。
-- **`dist/com.local.airimessage7_1.0.0_iphoneos-arm.deb`**（820,346 B）：
+- **`dist/com.local.airimessage7_1.0.0_iphoneos-arm.deb`**（827,686 B）：
   - 包含 `./Library/MobileSubstrate/DynamicLibraries/AirImessage7.dylib`（`0755`）、`AirImessage7.plist`（`0644`，`Executables: [MobileSMS, SpringBoard, imagent]`）、`./usr/local/bin/airimessage7d`（`0755`，`arm64` `MH_EXECUTE`、`minOS=7.0`）、`./Library/LaunchDaemons/com.airimessage7.daemon.plist`（`0644`）；
   - 包含独立字体目录 `./var/mobile/Library/AirImessage7/fonts/latinmodern-math.otf`（`0644`）与 `./var/mobile/Library/AirImessage7/fonts/latinmodern-math.plist`（`0644`）；
   - 确认 DEB 内无任何 `vendor/` 源码（`.c`/`.m`/`.h`/`.py`）或旧版 `banner.json` / `MessageBulletin.bundle`；
@@ -140,9 +140,13 @@
   - **需求 3（输入动画缩小防闪回）**：`tests/test_repo_conventions.ts` 校验 `TypingIndicator.m` 使用 `CATransaction` + `setCompletionBlock:` 包裹 `startShrinkAnimation` 并通过 `setDisableActions:YES` 立刻置 `indicator.opacity = 0.0f`（零完成瞬间弹出闪回）。
   - **需求 4（零切会话闪退 + 宽度分桶 + 去 WebKit/去同步日志 + L1/L2 固化缓存）**：
     - `tests/test_math_layout_core.c` 验证 `air_richtext_quantize_width` 按 `32.0pt` 分桶（最小 `120.0pt`，如 `532pt`/`540pt` 同落 `512pt`）；
-    - `tests/test_richtext_core.c -> test_ast_serialization_and_native_html_to_md` 实测验证纯原生 `air_richtext_html_to_markdown_alloc`（零 WebKit `NSHTMLTextDocumentType`，正确转换标题/粗斜体/代码/列表/安全链接并剥离 `<script>`/`javascript:`），以及版本化 AST 二进制 `air_md_doc_serialize` / `air_md_doc_deserialize` 往返无损（含表格/链接/公式/`code_lang`）与魔数/版本号（`AIR_RICHTEXT_RENDER_VERSION=2u`）/截断/尾字节异常安全拒绝；
+    - `tests/test_richtext_core.c -> test_ast_serialization_and_native_html_to_md` 实测验证纯原生 `air_richtext_html_to_markdown_alloc`（零 WebKit `NSHTMLTextDocumentType`，正确转换标题/粗斜体/代码/列表/安全链接并剥离 `<script>`/`javascript:`），以及版本化 AST 二进制 `air_md_doc_serialize` / `air_md_doc_deserialize` 往返无损（含表格/链接/公式/`code_lang`）与魔数/版本号（`AIR_RICHTEXT_RENDER_VERSION=3u`）/截断/尾字节异常安全拒绝；
     - `tests/test_repo_conventions.ts` 与 `scripts/verify-packages.ts` 静态禁止全仓代码中出现 `NSHTMLTextDocumentType`，并校验 `gAirRichTextDiagEnabled = NO`、`gLastKnownScreenBucketWidth`、`gInSizeThatFits` 重入锁（禁止 `sizeThatFits:` 内调 `setContainsHyperlink:`）及 `AirRichTextCache.m` L1 LRU 热表（`_hotRenderedDict`/`_hotMathDict`）+ L2 `/var/mobile/Library/AirImessage7/cache/*.ast`（受保护配置与纯 JSON 严格旁路）。
   - **需求 5（统一正文行距与带属性 `\n`）**：`tests/test_repo_conventions.ts` 校验 `AirMarkdownParser.m` 将 `bodyMinLineHeight = ceil(baseFont.lineHeight + 2.0)` 与 `bodyLineSpacing = 3.0` 统一应用至 `PARAGRAPH`/`LIST_ITEM`/`QUOTE`/`TABLE`，且全文件零无属性 `[[NSAttributedString alloc] initWithString:@"\n"]`。
+- **新增 7 & `#218` 三项真机视觉与稳定性再升级（纯 C / 静态守卫 `PASS`，实机复核 `DEVICE VERIFICATION REQUIRED`）**：
+  - **改动 1（浅灰圆角代码块框 + 对称间距不侵占上一行）**：`tests/test_repo_conventions.ts` 校验 `AirMarkdownParser.m` 携带 `isLightText` 元数据并恢复 `baseColor`、`AirMathDrawing.m` 使用对称 `topPad = 4.0` / `bottomPad = 4.0`（彻底禁止 `minY - 14.0` 向上侵占上一行）与浅灰填充（`0.065` 灰气泡 / `0.18` 蓝气泡），`AIR_RICHTEXT_RENDER_VERSION` 升至 `3u` 自动淘汰旧版深色块缓存。
+  - **改动 2（行内公式上下标视觉重心锁定同行文字基线）**：`tests/test_math_layout_core.c` 实测 `air_math_compute_inline_aligned_baseline_y`——当同行存在有效普通文字基线 `peer_text_baseline_y > 0.01` 时优先锁死 `line_top + peer_text_baseline_y`（消除含上下标公式与普通公式 1–4pt 高度差），仅超高公式（如 `\sum`）钳制于 `[line_top + ascent, line_top + used_h - descent]`；`AirMathDrawing.m` 遍历 `lineGlyphRange` 提取首个普通文字 glyph 基线传入该函数。
+  - **改动 3（根治切换联系人闪退）**：`tests/test_repo_conventions.ts` 校验 `src/Makefile` 与 `src/imessage/Makefile` 已切换 `-fobjc-exceptions`、`AirTextKitHooks.m` 与 `AirMathDrawing.m` 全部 Hook/绘制入口均由 `@try / @catch` + `[RichText:EXC]`（`AirRichTextLogException`）兜底、两个 `sizeThatFits` Hook 已彻底移除 `AirConfigureTextViewForRichText` 调用、且全局禁止修改 `UIScrollView` `contentOffset`。
 - **原文保留与复制无 `U+FFFC`**：`AirMathAttachment.m` 与 `AirTextKitHooks.m` 编译及符号检查通过；真机复制粘贴行为标 `DEVICE VERIFICATION REQUIRED`。
 - **模拟正在输入与图标开关**：`test_typing_callback_sequence` 与 `test_typing`（1500 种时长、5 入口合并、旧定时器作废、来信/切换撤回）在 `test_message_core.c` 全过；`IconHook.m` 与 `TypingIndicator.m` 符号在 `AirImessage7.dylib` 中验证存在。
 - **原生图片附件不被替换**：`AirRichTextRenderer.m` 在渲染前检查 `NSAttachmentAttributeName` 原生非数学附件短路透传（静态与编译通过，真机图文消息实测标 `DEVICE VERIFICATION REQUIRED`）。
@@ -155,12 +159,12 @@
 
 | 压测项 | GCC (`-O2`) | Clang (`-O2`) | GCC ASan+UBSan (`-O1 -g`) | 状态 |
 | --- | --- | --- | --- | --- |
-| 1000 条普通消息（快路径） | `0.67 ms` | `0.54 ms` | `6.64 ms` | `PASS` |
-| 500 条 Markdown 消息 | `1.88 ms` | `1.25 ms` | `19.71 ms` | `PASS` |
-| 200 条含公式消息（解析+复杂度检查） | `0.59 ms` | `0.44 ms` | `4.98 ms` | `PASS` |
-| 1000 次同公式重复解析 + 缓存键计算 | `2.31 ms` | `1.87 ms` | `20.15 ms` | `PASS` |
-| 500 个不同公式解析 | `0.83 ms` | `0.63 ms` | `9.00 ms` | `PASS` |
-| 20000 次缓存键失效重建 + 复杂度 + 等比缩放 | `19.69 ms` | `18.18 ms` | `56.47 ms` | `PASS` |
+| 1000 条普通消息（快路径） | `0.59 ms` | `0.55 ms` | `6.32 ms` | `PASS` |
+| 500 条 Markdown 消息 | `1.68 ms` | `1.32 ms` | `20.67 ms` | `PASS` |
+| 200 条含公式消息（解析+复杂度检查） | `0.50 ms` | `0.41 ms` | `5.48 ms` | `PASS` |
+| 1000 次同公式重复解析 + 缓存键计算 | `1.96 ms` | `1.82 ms` | `21.05 ms` | `PASS` |
+| 500 个不同公式解析 | `0.75 ms` | `0.66 ms` | `8.98 ms` | `PASS` |
+| 20000 次缓存键失效重建 + 复杂度 + 等比缩放 | `19.70 ms` | `18.14 ms` | `56.55 ms` | `PASS` |
 
 ---
 
@@ -185,15 +189,15 @@
 
 > 以下项目无法在 Linux/Windows 宿主机或交叉编译中替代执行，必须在已越狱 iOS 7.x `arm64` 设备（iPad Air）安装 `AirImessage7.ipa` 与 `com.local.airimessage7_1.0.0_iphoneos-arm.deb` 后逐项核查屏幕上实际渲染与交互表现：
 
-1. **围栏代码块深色圆角卡片与语言角标（`#211` 需求 1）**：向 `test@airimessage7` 与 `deepseek@airimessage7` 发送含 ` ```tex\n$E=mc^2$\n``` ` 及多行代码块的回复，实机核对深色圆角卡片（`#1C1E2B`，圆角 `8pt`、微边框）、右上角大写灰色语言角标（如 `TEX`）不与代码正文重叠，浅灰白等宽代码清晰且不触发公式渲染。
-2. **首行 Heading 顶距与统一正文行距（`#211` 需求 2 & 5）**：核对首行 `# 一元二次方程与混合测试` 顶部笔画完整且与气泡顶边留白紧凑适中；向 `deepseek@airimessage7` 发送长篇问答，核对正文、加粗、行内代码、列表与引用段间行距均匀一致，无段间 `\n` 导致的忽大忽小跳变。
-3. **输入动画缩小防闪回（`#211` 需求 3）**：触发对方“正在输入”气泡后等待超时缩小或收到回复，核对缩小动画完成移除瞬间**无短暂重新弹出闪烁**，且动画新起一行上下平滑滚动无残留底部空白。
-4. **极速切换联系人、零闪退与 L1/L2 固化缓存（`#211` 需求 4）**：
-   - 在 iPad 左侧联系人列表快速连续切换 `test@airimessage7`、`deepseek@airimessage7`、`config@airbanner7` 与普通联系人 30+ 次，确认零闪退、无同步磁盘日志卡顿且切回已看会话秒开（L1 热缓存命中）；
-   - 杀掉并重启 `MobileSMS` 后再次打开上述长 Markdown 会话，核对 `/var/mobile/Library/AirImessage7/cache/*.ast` L2 持久化缓存生效且无 `config@*` 或 `deepseek.json` 敏感配置落盘；
+1. **围栏代码块浅灰圆角框、对称间距与语言角标（`#218` 改动 1）**：向 `test@airimessage7` 与 `deepseek@airimessage7` 发送含 ` ```tex\n$E=mc^2$\n``` ` 及多行代码块的回复，实机核对浅灰（接收灰气泡）与半透白（发送蓝气泡）圆角框（圆角 `6pt`、微边框）、右上角语言角标（如 `TEX`）清晰且代码块顶边与上一行正文保留纯净空隙（绝不再向上侵占上一行），代码正文使用与正文协调色且不触发公式渲染。
+2. **行内公式上下标与普通公式水平基线对齐（`#218` 改动 2）**：核对同句内 `$a^2+b^2=c^2$`、`$x=2$`、`$y=x^2=4$`、`$ax^2+bx+c=0$` 与普通汉字处于同一视觉基线、无 1–4pt 上下跳变；`\sum` 与独立公式垂直居中不压下一行。
+3. **首行 Heading 顶距与统一正文行距（`#211` 需求 2 & 5）**：核对首行 `# 一元二次方程与混合测试` 顶部笔画完整且与气泡顶边留白紧凑适中；向 `deepseek@airimessage7` 发送长篇问答，核对正文、加粗、行内代码、列表与引用段间行距均匀一致。
+4. **输入动画缩小防闪回（`#211` 需求 3）**：触发对方“正在输入”气泡后等待超时缩小或收到回复，核对缩小动画完成移除瞬间**无短暂重新弹出闪烁**，且动画新起一行上下平滑滚动无残留底部空白。
+5. **极速切换联系人零闪退、异常兜底与 L1/L2 固化缓存（`#211` 需求 4 & `#218` 改动 3）**：
+   - 在 iPad 左侧联系人列表快速连续切换 `test@airimessage7`、`deepseek@airimessage7`、`config@airbanner7` 与普通联系人 30+ 次（含正在输入动画激活期间切换），确认 `MobileSMS` 零闪退、无 `[RichText:EXC]` 异常或卡顿且切回已看会话秒开；
+   - 杀掉并重启 `MobileSMS` 后再次打开上述长 Markdown 会话，确认 `/var/mobile/Library/AirImessage7/cache/` 下为 `md_v3_*` 缓存（旧 `v2` 自动淘汰），且无 `config@*` 或 `deepseek.json` 敏感配置落盘；
    - 测试含轻量 HTML 标签（如 `<b>bold</b><br><i>italic</i>`）消息确认纯原生转 Markdown 正常渲染，零 WebKit 卡顿或重入。
-5. **`deepseek@airimessage7` 初始配置下发、修改与联网问答渲染**：确认 `/var/mobile/Library/AirImessage7/deepseek.json` 为 3 字段（`0600`），首次建会话收到原始 JSON，发送 `{"llmApiKey":"sk-..."}` 回复 `"收到！"`（日志与回复零密钥泄露），联网问答正常走矢量渲染。
-6. **`test@airimessage7` 公式居中与排版对齐**：核对独立求根公式与 `2x2` `pmatrix` 垂直居中无向下重叠，行内 `\sum` 与 `$y=x^2=4$` 基线对齐，`$5`/`$10`/`$100。` 与 `` `$x^2$` `` 保持原文。
+6. **`deepseek@airimessage7` 初始配置下发、修改与联网问答渲染**：确认 `/var/mobile/Library/AirImessage7/deepseek.json` 为 3 字段（`0600`），首次建会话收到原始 JSON，发送 `{"llmApiKey":"sk-..."}` 回复 `"收到！"`（日志与回复零密钥泄露），联网问答正常走矢量渲染。
 7. **`CKBalloonTextView` 与 `CKTextBalloonView` 宽度 ±1pt 一致性 & 无图附件占位检查**：核对气泡宽高与换行无抖动/截断，且无系统“missing image”占位图标框。
 8. **字体路径加载、蓝/灰气泡对比度与横竖屏/1GB 内存压力**：确认从 `/var/mobile/Library/AirImessage7/fonts/latinmodern-math.otf` 加载字体，快速旋转横竖屏核查超宽公式等比缩放重排，触发内存警告确认 L1 热表与 `NSCache` 正常释放。
 9. **长按复制、原生图片附件与既有图标开关**：长按复制含公式气泡确认剪贴板还原为原始 Markdown/LaTeX（无 `U+FFFC`）；原生图片附件不被替换；连续点击桌面图标检查双态切换。

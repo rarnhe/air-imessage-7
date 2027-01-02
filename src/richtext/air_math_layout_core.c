@@ -680,6 +680,37 @@ double air_math_compute_clamped_baseline_y(double line_top,
     return candidate;
 }
 
+double air_math_compute_inline_aligned_baseline_y(double line_top,
+                                                  double used_line_height,
+                                                  double peer_text_baseline_y,
+                                                  double glyph_loc_y,
+                                                  double math_ascent,
+                                                  double math_descent) {
+    double safe_top = air_is_finite_double(line_top) ? line_top : 0.0;
+    double safe_ascent = (air_is_finite_double(math_ascent) && math_ascent > 0.0) ? math_ascent : 0.0;
+    double safe_descent = (air_is_finite_double(math_descent) && math_descent > 0.0) ? math_descent : 0.0;
+    double total_math_h = safe_ascent + safe_descent;
+    double safe_height = (air_is_finite_double(used_line_height) && used_line_height > 0.0)
+        ? used_line_height
+        : total_math_h;
+
+    double min_y = safe_top + safe_ascent;
+    if (safe_height < total_math_h) {
+        return min_y;
+    }
+    double max_y = safe_top + safe_height - safe_descent;
+    double candidate = (air_is_finite_double(peer_text_baseline_y) && peer_text_baseline_y > 0.01)
+        ? (safe_top + peer_text_baseline_y)
+        : (safe_top + air_math_resolve_glyph_baseline_y(glyph_loc_y, safe_ascent));
+    if (candidate < min_y) {
+        return min_y;
+    }
+    if (candidate > max_y) {
+        return max_y;
+    }
+    return candidate;
+}
+
 bool air_richtext_should_clamp_top_alignment_inset(bool is_rendered_richtext,
                                                    double first_line_max_font_size,
                                                    double base_font_size,

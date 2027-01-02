@@ -32,7 +32,7 @@ $(TWEAK_ID)_FILES = \
 	../../vendor/iosMath/render/internal/MTFontMathTable.m \
 	../../vendor/iosMath/render/internal/MTTypesetter.m
 $(TWEAK_ID)_FRAMEWORKS = Foundation UIKit CoreGraphics CoreText QuartzCore
-$(TWEAK_ID)_CFLAGS = -fobjc-arc -fno-objc-exceptions -fno-exceptions -fno-threadsafe-statics -Wno-expansion-to-defined -Wno-deprecated-declarations -I../richtext -I../../vendor/md4c -I../../vendor/iosMath -I../../vendor/iosMath/lib -I../../vendor/iosMath/render -I../../vendor/iosMath/render/internal
+$(TWEAK_ID)_CFLAGS = -fobjc-arc -fobjc-exceptions -fno-exceptions -fno-threadsafe-statics -Wno-expansion-to-defined -Wno-deprecated-declarations -I../richtext -I../../vendor/md4c -I../../vendor/iosMath -I../../vendor/iosMath/lib -I../../vendor/iosMath/render -I../../vendor/iosMath/render/internal
 $(TWEAK_ID)_LDFLAGS = -Wl,-undefined,dynamic_lookup
 
 include $(THEOS_MAKE_PATH)/tweak.mk

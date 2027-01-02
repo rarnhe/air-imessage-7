@@ -728,7 +728,6 @@ static void AirAppendInlineTextSegment(NSMutableAttributedString *outAttr,
     UIFont *monoFont = AirMonospaceFontWithSize(MAX(11.0, baseFont.pointSize - 1.5));
     UIFont *codeBlockFont = AirMonospaceFontWithSize(MAX(10.5, baseFont.pointSize - 2.0));
     UIColor *codeBgColor = AirEffectiveCodeBackgroundColor(isLightText);
-    UIColor *codeCardTextColor = [UIColor colorWithRed:0.95 green:0.96 blue:0.98 alpha:1.0];
     UIColor *linkColor = AirEffectiveLinkColor(isLightText);
     UIColor *quoteColor = [baseColor colorWithAlphaComponent:0.92];
     UIColor *quoteBarColor = [baseColor colorWithAlphaComponent:(isLightText ? 0.65 : 0.45)];
@@ -814,18 +813,21 @@ static void AirAppendInlineTextSegment(NSMutableAttributedString *outAttr,
                 }
 
                 NSMutableParagraphStyle *cStyle = [[NSMutableParagraphStyle alloc] init];
-                cStyle.firstLineHeadIndent = 14.0;
-                cStyle.headIndent = 14.0;
-                cStyle.tailIndent = -14.0;
+                cStyle.firstLineHeadIndent = 10.0;
+                cStyle.headIndent = 10.0;
+                cStyle.tailIndent = -10.0;
                 cStyle.lineSpacing = 3.0;
                 cStyle.minimumLineHeight = ceil(codeBlockFont.lineHeight + 2.0);
-                cStyle.paragraphSpacingBefore = (upperLang.length > 0) ? 18.0 : 12.0;
-                cStyle.paragraphSpacing = 10.0;
+                cStyle.paragraphSpacingBefore = 8.0;
+                cStyle.paragraphSpacing = 8.0;
 
-                NSDictionary *cardMeta = @{ @"lang": upperLang };
+                NSDictionary *cardMeta = @{
+                    @"lang": upperLang,
+                    @"isLightText": @(isLightText)
+                };
                 NSDictionary *cAttrs = @{
                     NSFontAttributeName: codeBlockFont,
-                    NSForegroundColorAttributeName: codeCardTextColor,
+                    NSForegroundColorAttributeName: baseColor,
                     NSParagraphStyleAttributeName: cStyle,
                     kAirRichTextCodeBlockAttributeName: cardMeta
                 };

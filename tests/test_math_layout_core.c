@@ -314,6 +314,22 @@ static void test_vector_drawing_gates_and_top_inset_clamp(void) {
     double bad_base = air_math_compute_clamped_baseline_y(NAN, NAN, NAN, 14.0, 6.0, false);
     assert(isfinite(bad_base) && near_eq(bad_base, 14.0, 1e-9));
 
+    /* #218 Req 2: Inline formula visual-center locking to peer text baseline (eliminates sub/superscript 1-4pt shift) */
+    assert(AIR_RICHTEXT_RENDER_VERSION == 3u);
+    /* Valid peer_text_baseline_y overrides drifted glyph_loc_y when within [min_y, max_y] */
+    assert(near_eq(air_math_compute_inline_aligned_baseline_y(50.0, 24.0, 16.0, 19.0, 12.0, 5.0), 66.0, 1e-9));
+    /* No peer text on line (<= 0.01 / NAN) falls back to glyph_loc_y resolution */
+    assert(near_eq(air_math_compute_inline_aligned_baseline_y(50.0, 24.0, 0.0, 17.5, 12.0, 5.0), 67.5, 1e-9));
+    assert(near_eq(air_math_compute_inline_aligned_baseline_y(50.0, 24.0, NAN, 0.0, 12.0, 5.0), 62.0, 1e-9));
+    /* Tall formula (\sum) clamps to max_y = line_top + used_h - descent even if peer_text_baseline_y is lower */
+    assert(near_eq(air_math_compute_inline_aligned_baseline_y(50.0, 26.0, 20.0, 24.0, 14.0, 10.0), 66.0, 1e-9));
+    /* Formula with tall ascent clamps up to min_y = line_top + ascent */
+    assert(near_eq(air_math_compute_inline_aligned_baseline_y(50.0, 28.0, 12.0, 12.0, 16.0, 4.0), 66.0, 1e-9));
+    /* Tight line (< ascent + descent) pins top at line_top */
+    assert(near_eq(air_math_compute_inline_aligned_baseline_y(50.0, 18.0, 16.0, 17.0, 14.0, 10.0), 64.0, 1e-9));
+    double bad_inline = air_math_compute_inline_aligned_baseline_y(NAN, 24.0, INFINITY, NAN, 12.0, 4.0);
+    assert(isfinite(bad_inline) && near_eq(bad_inline, 12.0, 1e-9));
+
     /* Bug 2 + #211 Req 2: First-line heading converges to min(orig, 4.0) while math clamps to 0.0 */
     assert(air_richtext_should_clamp_top_alignment_inset(false, 20.0, 16.0, true) == false);
     assert(air_richtext_should_clamp_top_alignment_inset(true, 16.0, 16.0, false) == false);

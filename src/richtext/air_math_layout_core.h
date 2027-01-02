@@ -157,6 +157,13 @@ double air_math_compute_clamped_baseline_y(double line_top,
                                            double math_descent,
                                            bool is_display_mode);
 
+double air_math_compute_inline_aligned_baseline_y(double line_top,
+                                                  double used_line_height,
+                                                  double peer_text_baseline_y,
+                                                  double glyph_loc_y,
+                                                  double math_ascent,
+                                                  double math_descent);
+
 bool air_richtext_should_clamp_top_alignment_inset(bool is_rendered_richtext,
                                                    double first_line_max_font_size,
                                                    double base_font_size,
