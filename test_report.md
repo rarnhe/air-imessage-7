@@ -147,6 +147,12 @@
   - **改动 1（浅灰圆角代码块框 + 对称间距不侵占上一行）**：`tests/test_repo_conventions.ts` 校验 `AirMarkdownParser.m` 携带 `isLightText` 元数据并恢复 `baseColor`、`AirMathDrawing.m` 使用对称 `topPad = 4.0` / `bottomPad = 4.0`（彻底禁止 `minY - 14.0` 向上侵占上一行）与浅灰填充（`0.065` 灰气泡 / `0.18` 蓝气泡），`AIR_RICHTEXT_RENDER_VERSION` 升至 `3u` 自动淘汰旧版深色块缓存。
   - **改动 2（行内公式上下标视觉重心锁定同行文字基线）**：`tests/test_math_layout_core.c` 实测 `air_math_compute_inline_aligned_baseline_y`——当同行存在有效普通文字基线 `peer_text_baseline_y > 0.01` 时优先锁死 `line_top + peer_text_baseline_y`（消除含上下标公式与普通公式 1–4pt 高度差），仅超高公式（如 `\sum`）钳制于 `[line_top + ascent, line_top + used_h - descent]`；`AirMathDrawing.m` 遍历 `lineGlyphRange` 提取首个普通文字 glyph 基线传入该函数。
   - **改动 3（根治切换联系人闪退）**：`tests/test_repo_conventions.ts` 校验 `src/Makefile` 与 `src/imessage/Makefile` 已切换 `-fobjc-exceptions`、`AirTextKitHooks.m` 与 `AirMathDrawing.m` 全部 Hook/绘制入口均由 `@try / @catch` + `[RichText:EXC]`（`AirRichTextLogException`）兜底、两个 `sizeThatFits` Hook 已彻底移除 `AirConfigureTextViewForRichText` 调用、且全局禁止修改 `UIScrollView` `contentOffset`。
+- **新增 8 & `#225` 三项精准修复（纯 C / JS / 静态守卫 `PASS`，实机渲染与图片多模态联网 `DEVICE VERIFICATION REQUIRED`）**：
+  - **需求 1 & 2（彻底消除代码块灰框上下边缘重叠）**：`tests/test_math_layout_core.c` 实测 `air_code_card_compute_vertical_bounds`——跳过首行 `paragraphSpacingBefore = 12.0` 精确从 `first_glyph_top`（`first_line_top + first_base - ascender`）起算 `top_pad = 6.0`（且 `>= first_line_top + 4.0`），并从含负下伸部 `font_descender` 的 `last_glyph_bottom`（`last_line_top + last_base - descender`）起算 `bottom_pad = 7.0`；`AirMarkdownParser.m` 将代码块 `paragraphSpacingBefore`/`paragraphSpacing` 设为 `12.0`，`AirRichTextTypes.h` 升级 `AIR_RICHTEXT_RENDER_VERSION` 为 `4u` 自动淘汰旧缓存。
+  - **需求 3（`deepseek@airimessage7` 图片压缩多模态提问）**：
+    - `tests/test_message_core.c` 验证 `imb_should_intercept_outgoing_with_attachments`（带附件时即使 `text` 为空或仅 `\uFFFC` 仍允许拦截 `deepseek@airimessage7`，保留普通账号隔离与 `bridge_enabled == false` 放行）；
+    - `tests/test_config.mjs` 验证 `configCommand(..., hasImages)` 4 参数规则：`hasImages === true` 时不把空文本或 `{...}` 当配置 JSON 报错（无 key 回传配置，有 key 直接返回 `{callDeepSeek: true}`）；
+    - `tests/test_repo_conventions.ts` 校验 `src/daemon/Makefile` 仅链接 `Foundation JavaScriptCore ImageIO CoreGraphics MobileCoreServices`（零 Carbon、零 UIKit），`src/daemon/main.m` 使用 `CGImageSourceCreateWithURL` / `CGImageDestinationCreateWithData` 自适应 JPEG 压缩并编码 `data:image/jpeg;base64,`，`src/imessage/MessageHook.m` 接入 `ExtractMessageImagePaths` 与 IPC `imagePaths`。
 - **原文保留与复制无 `U+FFFC`**：`AirMathAttachment.m` 与 `AirTextKitHooks.m` 编译及符号检查通过；真机复制粘贴行为标 `DEVICE VERIFICATION REQUIRED`。
 - **模拟正在输入与图标开关**：`test_typing_callback_sequence` 与 `test_typing`（1500 种时长、5 入口合并、旧定时器作废、来信/切换撤回）在 `test_message_core.c` 全过；`IconHook.m` 与 `TypingIndicator.m` 符号在 `AirImessage7.dylib` 中验证存在。
 - **原生图片附件不被替换**：`AirRichTextRenderer.m` 在渲染前检查 `NSAttachmentAttributeName` 原生非数学附件短路透传（静态与编译通过，真机图文消息实测标 `DEVICE VERIFICATION REQUIRED`）。
@@ -159,12 +165,12 @@
 
 | 压测项 | GCC (`-O2`) | Clang (`-O2`) | GCC ASan+UBSan (`-O1 -g`) | 状态 |
 | --- | --- | --- | --- | --- |
-| 1000 条普通消息（快路径） | `0.59 ms` | `0.55 ms` | `6.32 ms` | `PASS` |
-| 500 条 Markdown 消息 | `1.68 ms` | `1.32 ms` | `20.67 ms` | `PASS` |
-| 200 条含公式消息（解析+复杂度检查） | `0.50 ms` | `0.41 ms` | `5.48 ms` | `PASS` |
-| 1000 次同公式重复解析 + 缓存键计算 | `1.96 ms` | `1.82 ms` | `21.05 ms` | `PASS` |
-| 500 个不同公式解析 | `0.75 ms` | `0.66 ms` | `8.98 ms` | `PASS` |
-| 20000 次缓存键失效重建 + 复杂度 + 等比缩放 | `19.70 ms` | `18.14 ms` | `56.55 ms` | `PASS` |
+| 1000 条普通消息（快路径） | `0.62 ms` | `0.54 ms` | `6.37 ms` | `PASS` |
+| 500 条 Markdown 消息 | `1.65 ms` | `1.23 ms` | `18.83 ms` | `PASS` |
+| 200 条含公式消息（解析+复杂度检查） | `0.50 ms` | `0.43 ms` | `4.71 ms` | `PASS` |
+| 1000 次同公式重复解析 + 缓存键计算 | `1.95 ms` | `1.84 ms` | `18.18 ms` | `PASS` |
+| 500 个不同公式解析 | `0.70 ms` | `0.66 ms` | `8.78 ms` | `PASS` |
+| 20000 次缓存键失效重建 + 复杂度 + 等比缩放 | `18.54 ms` | `18.29 ms` | `57.28 ms` | `PASS` |
 
 ---
 
@@ -179,9 +185,9 @@
 
 ## 14. 既有功能与构建回归摘要（`PASS`）
 
-- **配置会话（`tests/test_config.mjs`）**：ES5 规则在 Node 22 实测通过 `config@airbanner7`、`config@airvoice7` 查询/合并写入/密钥保留/非法拒绝，以及 `deepseek@airimessage7` 3 字段（`llmUrl`/`llmApiKey`/`llmModel`）合并校验、空 key 回传原文与有 key 触发 `callDeepSeek`。
+- **配置会话（`tests/test_config.mjs`）**：ES5 规则在 Node 22 实测通过 `config@airbanner7`、`config@airvoice7` 查询/合并写入/密钥保留/非法拒绝，以及 `deepseek@airimessage7` 3 字段（`llmUrl`/`llmApiKey`/`llmModel`）合并校验、空 key 回传原文、有 key 触发 `callDeepSeek` 与 `hasImages` 多模态绕过配置解析。
 - **无 Node 嵌入与清单同步（`tests/test_embed.sh` & `scripts/manifest.ts`）**：仅用 `od` + `awk` 生成 C 数组并逐字节与含中文及 CRLF 样本比对一致；清单同步在只读模式下通过。
-- **输入状态核心（`tests/test_message_core.c`）**：覆盖同 GUID 回显、本人消息、空回执、未知方向、同会话重建、不同会话隔离、`.deepseek_init_sent` 读写、65s/3s 超时与输入动画滚动数学。
+- **输入状态核心（`tests/test_message_core.c`）**：覆盖同 GUID 回显、本人消息、空回执、未知方向、同会话重建、不同会话隔离、`.deepseek_init_sent` 读写、带图附件拦截、65s/3s 超时与输入动画滚动数学。
 
 ---
 
@@ -189,18 +195,20 @@
 
 > 以下项目无法在 Linux/Windows 宿主机或交叉编译中替代执行，必须在已越狱 iOS 7.x `arm64` 设备（iPad Air）安装 `AirImessage7.ipa` 与 `com.local.airimessage7_1.0.0_iphoneos-arm.deb` 后逐项核查屏幕上实际渲染与交互表现：
 
-1. **围栏代码块浅灰圆角框、对称间距与语言角标（`#218` 改动 1）**：向 `test@airimessage7` 与 `deepseek@airimessage7` 发送含 ` ```tex\n$E=mc^2$\n``` ` 及多行代码块的回复，实机核对浅灰（接收灰气泡）与半透白（发送蓝气泡）圆角框（圆角 `6pt`、微边框）、右上角语言角标（如 `TEX`）清晰且代码块顶边与上一行正文保留纯净空隙（绝不再向上侵占上一行），代码正文使用与正文协调色且不触发公式渲染。
-2. **行内公式上下标与普通公式水平基线对齐（`#218` 改动 2）**：核对同句内 `$a^2+b^2=c^2$`、`$x=2$`、`$y=x^2=4$`、`$ax^2+bx+c=0$` 与普通汉字处于同一视觉基线、无 1–4pt 上下跳变；`\sum` 与独立公式垂直居中不压下一行。
-3. **首行 Heading 顶距与统一正文行距（`#211` 需求 2 & 5）**：核对首行 `# 一元二次方程与混合测试` 顶部笔画完整且与气泡顶边留白紧凑适中；向 `deepseek@airimessage7` 发送长篇问答，核对正文、加粗、行内代码、列表与引用段间行距均匀一致。
-4. **输入动画缩小防闪回（`#211` 需求 3）**：触发对方“正在输入”气泡后等待超时缩小或收到回复，核对缩小动画完成移除瞬间**无短暂重新弹出闪烁**，且动画新起一行上下平滑滚动无残留底部空白。
-5. **极速切换联系人零闪退、异常兜底与 L1/L2 固化缓存（`#211` 需求 4 & `#218` 改动 3）**：
+1. **围栏代码块浅灰圆角框精确上下留白与语言角标（`#225` 需求 1 & 2）**：向 `test@airimessage7` 发送 `test.md`，实机核对 ` ```tex\n$E=mc^2$\n``` ` 浅灰圆角卡片顶边与上一行行内代码 `` `$x^2$` `` 底边之间保持至少 `4–6pt` 清晰留白、绝无贴边或重叠；卡片底边低于 `$E=mc^2$` 文字底边约 `7pt`（代码在灰框内垂直居中），右上角 `TEX` 角标与首行代码水平/垂直对齐。
+2. **`deepseek@airimessage7` 发送图片压缩与多模态问答（`#225` 需求 3）**：
+   - 向 `deepseek@airimessage7` 发送纯图片（不带文字）以及图文混合消息，确认发出图片气泡不再卡在“正在发送”；
+   - 确认 `airimessage7d` 经 ImageIO 压缩（`<= 1280px`、`<= 350KB` JPEG、自动纠偏 EXIF、日志仅打字节数与张数不泄露密钥与 base64）后调用接口并返回 Markdown/公式回复（若上游模型支持视觉则正常回答，若纯文本模型返回错误也应输出脱敏后的清晰中文提示）。
+3. **行内公式上下标与普通公式水平基线对齐（`#218` 改动 2）**：核对同句内 `$a^2+b^2=c^2$`、`$x=2$`、`$y=x^2=4$`、`$ax^2+bx+c=0$` 与普通汉字处于同一视觉基线、无 1–4pt 上下跳变；`\sum` 与独立公式垂直居中不压下一行。
+4. **首行 Heading 顶距与统一正文行距（`#211` 需求 2 & 5）**：核对首行 `# 一元二次方程与混合测试` 顶部笔画完整且与气泡顶边留白紧凑适中；向 `deepseek@airimessage7` 发送长篇问答，核对正文、加粗、行内代码、列表与引用段间行距均匀一致。
+5. **输入动画缩小防闪回（`#211` 需求 3）**：触发对方“正在输入”气泡后等待超时缩小或收到回复，核对缩小动画完成移除瞬间**无短暂重新弹出闪烁**，且动画新起一行上下平滑滚动无残留底部空白。
+6. **极速切换联系人零闪退、异常兜底与 L1/L2 固化缓存（`#211` 需求 4 & `#218` 改动 3）**：
    - 在 iPad 左侧联系人列表快速连续切换 `test@airimessage7`、`deepseek@airimessage7`、`config@airbanner7` 与普通联系人 30+ 次（含正在输入动画激活期间切换），确认 `MobileSMS` 零闪退、无 `[RichText:EXC]` 异常或卡顿且切回已看会话秒开；
-   - 杀掉并重启 `MobileSMS` 后再次打开上述长 Markdown 会话，确认 `/var/mobile/Library/AirImessage7/cache/` 下为 `md_v3_*` 缓存（旧 `v2` 自动淘汰），且无 `config@*` 或 `deepseek.json` 敏感配置落盘；
+   - 杀掉并重启 `MobileSMS` 后再次打开上述长 Markdown 会话，确认 `/var/mobile/Library/AirImessage7/cache/` 下为 `md_v4_*` 缓存（旧 `v3` 自动淘汰），且无 `config@*` 或 `deepseek.json` 敏感配置落盘；
    - 测试含轻量 HTML 标签（如 `<b>bold</b><br><i>italic</i>`）消息确认纯原生转 Markdown 正常渲染，零 WebKit 卡顿或重入。
-6. **`deepseek@airimessage7` 初始配置下发、修改与联网问答渲染**：确认 `/var/mobile/Library/AirImessage7/deepseek.json` 为 3 字段（`0600`），首次建会话收到原始 JSON，发送 `{"llmApiKey":"sk-..."}` 回复 `"收到！"`（日志与回复零密钥泄露），联网问答正常走矢量渲染。
-7. **`CKBalloonTextView` 与 `CKTextBalloonView` 宽度 ±1pt 一致性 & 无图附件占位检查**：核对气泡宽高与换行无抖动/截断，且无系统“missing image”占位图标框。
-8. **字体路径加载、蓝/灰气泡对比度与横竖屏/1GB 内存压力**：确认从 `/var/mobile/Library/AirImessage7/fonts/latinmodern-math.otf` 加载字体，快速旋转横竖屏核查超宽公式等比缩放重排，触发内存警告确认 L1 热表与 `NSCache` 正常释放。
-9. **长按复制、原生图片附件与既有图标开关**：长按复制含公式气泡确认剪贴板还原为原始 Markdown/LaTeX（无 `U+FFFC`）；原生图片附件不被替换；连续点击桌面图标检查双态切换。
+7. **`deepseek@airimessage7` 初始配置下发、修改与联网问答渲染**：确认 `/var/mobile/Library/AirImessage7/deepseek.json` 为 3 字段（`0600`），首次建会话收到原始 JSON，发送 `{"llmApiKey":"sk-..."}` 回复 `"收到！"`（日志与回复零密钥泄露），联网问答正常走矢量渲染。
+8. **`CKBalloonTextView` 与 `CKTextBalloonView` 宽度 ±1pt 一致性 & 无图附件占位检查**：核对气泡宽高与换行无抖动/截断，且无系统“missing image”占位图标框。
+9. **字体路径加载、蓝/灰气泡对比度、横竖屏/1GB 内存压力、长按复制与开关**：确认从 `/var/mobile/Library/AirImessage7/fonts/latinmodern-math.otf` 加载字体；快速旋转横竖屏重排；长按复制含公式气泡还原原始 Markdown/LaTeX（无 `U+FFFC`）；原生图片附件在普通联系人会话不被替换；连续点击桌面图标双态切换正常。
 
 ---
 

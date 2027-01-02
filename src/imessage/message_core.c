@@ -134,21 +134,35 @@ bool imb_is_imessage_service_name(const char *service_name) {
     return false;
 }
 
-bool imb_should_intercept_outgoing_for_account(bool bridge_enabled,
-                                               bool has_real_account,
-                                               const char *recipient,
-                                               const char *chat_guid,
-                                               const char *text) {
+bool imb_should_intercept_outgoing_with_attachments(bool bridge_enabled,
+                                                    bool has_real_account,
+                                                    const char *recipient,
+                                                    const char *chat_guid,
+                                                    const char *text,
+                                                    bool has_attachments) {
     if (!bridge_enabled) {
         return false;
     }
-    if (!text || text[0] == '\0') {
+    if (!has_attachments && (!text || text[0] == '\0')) {
         return false;
     }
     if (imb_config_account(recipient, 45) || imb_config_account(chat_guid, 45)) {
         return true;
     }
     return !has_real_account;
+}
+
+bool imb_should_intercept_outgoing_for_account(bool bridge_enabled,
+                                               bool has_real_account,
+                                               const char *recipient,
+                                               const char *chat_guid,
+                                               const char *text) {
+    return imb_should_intercept_outgoing_with_attachments(bridge_enabled,
+                                                          has_real_account,
+                                                          recipient,
+                                                          chat_guid,
+                                                          text,
+                                                          false);
 }
 
 uint64_t imb_compute_outgoing_delivered_flags(uint64_t existing_flags) {

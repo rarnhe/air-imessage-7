@@ -314,8 +314,8 @@ static void test_vector_drawing_gates_and_top_inset_clamp(void) {
     double bad_base = air_math_compute_clamped_baseline_y(NAN, NAN, NAN, 14.0, 6.0, false);
     assert(isfinite(bad_base) && near_eq(bad_base, 14.0, 1e-9));
 
-    /* #218 Req 2: Inline formula visual-center locking to peer text baseline (eliminates sub/superscript 1-4pt shift) */
-    assert(AIR_RICHTEXT_RENDER_VERSION == 3u);
+    /* #218 Req 2 + #225 Req 1: Inline formula visual-center locking & render version 4u */
+    assert(AIR_RICHTEXT_RENDER_VERSION == 4u);
     /* Valid peer_text_baseline_y overrides drifted glyph_loc_y when within [min_y, max_y] */
     assert(near_eq(air_math_compute_inline_aligned_baseline_y(50.0, 24.0, 16.0, 19.0, 12.0, 5.0), 66.0, 1e-9));
     /* No peer text on line (<= 0.01 / NAN) falls back to glyph_loc_y resolution */
@@ -329,6 +329,29 @@ static void test_vector_drawing_gates_and_top_inset_clamp(void) {
     assert(near_eq(air_math_compute_inline_aligned_baseline_y(50.0, 18.0, 16.0, 17.0, 14.0, 10.0), 64.0, 1e-9));
     double bad_inline = air_math_compute_inline_aligned_baseline_y(NAN, 24.0, INFINITY, NAN, 12.0, 4.0);
     assert(isfinite(bad_inline) && near_eq(bad_inline, 12.0, 1e-9));
+
+    /* #225 Req 1 & 2: Code block card vertical glyph bounds (skips paragraphSpacingBefore, pads descenders) */
+    {
+        double top = 0.0, bottom = 0.0;
+        /* Single line with paragraphSpacingBefore=12: glyph top = 100+26-11 = 115, bottom = 100+26-(-3.5) = 129.5 */
+        air_code_card_compute_vertical_bounds(100.0, 26.0, 100.0, 26.0, 11.0, -3.5, 6.0, 7.0, &top, &bottom);
+        assert(near_eq(top, 109.0, 1e-9));
+        assert(near_eq(bottom, 136.5, 1e-9));
+
+        /* Clamps card_top >= first_line_top + 4.0 when top_pad is large and first_glyph_top - first_line_top >= 10.0 */
+        air_code_card_compute_vertical_bounds(100.0, 21.0, 100.0, 21.0, 11.0, -3.5, 8.0, 7.0, &top, &bottom);
+        assert(near_eq(top, 104.0, 1e-9));
+        assert(near_eq(bottom, 131.5, 1e-9));
+
+        /* Multi-line code block spans from first glyph top to last glyph bottom + bottom_pad */
+        air_code_card_compute_vertical_bounds(100.0, 26.0, 140.0, 14.0, 11.0, -3.5, 6.0, 7.0, &top, &bottom);
+        assert(near_eq(top, 109.0, 1e-9));
+        assert(near_eq(bottom, 164.5, 1e-9));
+
+        /* Positive descender normalized to negative; NaN/Inf safe with min height >= 4pt */
+        air_code_card_compute_vertical_bounds(NAN, 0.0, INFINITY, -1.0, 11.0, 3.5, -1.0, -1.0, &top, &bottom);
+        assert(isfinite(top) && isfinite(bottom) && bottom >= top + 4.0);
+    }
 
     /* Bug 2 + #211 Req 2: First-line heading converges to min(orig, 4.0) while math clamps to 0.0 */
     assert(air_richtext_should_clamp_top_alignment_inset(false, 20.0, 16.0, true) == false);

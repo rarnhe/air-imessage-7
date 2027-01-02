@@ -6,7 +6,7 @@ include $(THEOS)/makefiles/common.mk
 
 TOOL_NAME = $(DAEMON_NAME)
 $(DAEMON_NAME)_FILES = main.m
-$(DAEMON_NAME)_FRAMEWORKS = Foundation JavaScriptCore
+$(DAEMON_NAME)_FRAMEWORKS = Foundation JavaScriptCore ImageIO CoreGraphics MobileCoreServices
 $(DAEMON_NAME)_CFLAGS = -I. -fno-exceptions -Wno-expansion-to-defined -Wno-deprecated-declarations
 $(DAEMON_NAME)_OBJCFLAGS = -fobjc-arc -fno-objc-exceptions -fno-threadsafe-statics
 $(DAEMON_NAME)_CODESIGN_FLAGS = -Sentitlements.plist

@@ -177,6 +177,17 @@ double air_richtext_adjust_top_alignment_inset(double orig_top_inset,
 
 double air_richtext_quantize_width(double width);
 
+void air_code_card_compute_vertical_bounds(double first_line_top,
+                                           double first_glyph_baseline_y,
+                                           double last_line_top,
+                                           double last_glyph_baseline_y,
+                                           double font_ascender,
+                                           double font_descender,
+                                           double top_pad,
+                                           double bottom_pad,
+                                           double *out_card_top,
+                                           double *out_card_bottom);
+
 #ifdef __cplusplus
 }
 #endif

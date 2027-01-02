@@ -818,8 +818,8 @@ static void AirAppendInlineTextSegment(NSMutableAttributedString *outAttr,
                 cStyle.tailIndent = -10.0;
                 cStyle.lineSpacing = 3.0;
                 cStyle.minimumLineHeight = ceil(codeBlockFont.lineHeight + 2.0);
-                cStyle.paragraphSpacingBefore = 8.0;
-                cStyle.paragraphSpacing = 8.0;
+                cStyle.paragraphSpacingBefore = 12.0;
+                cStyle.paragraphSpacing = 12.0;
 
                 NSDictionary *cardMeta = @{
                     @"lang": upperLang,

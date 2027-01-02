@@ -1,9 +1,14 @@
 #import "../ConfigChannel.h"
 #import <JavaScriptCore/JavaScriptCore.h>
+#import <ImageIO/ImageIO.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <MobileCoreServices/MobileCoreServices.h>
+#import <MobileCoreServices/UTCoreTypes.h>
 #include <notify.h>
 #include <pthread.h>
 #include <sys/stat.h>
 #include <fcntl.h>
+#include <limits.h>
 
 #define STATE @APP_RUNTIME_DIR "/state"
 #define DEEPSEEK_CONFIG_PATH @APP_RUNTIME_DIR "/deepseek.json"
@@ -154,8 +159,144 @@ static NSString *TruncateUTF8ForFrame(NSString *text) {
     return [[text substringToIndex:lo] stringByAppendingString:suffix];
 }
 
-static NSString *CallDeepSeekAPI(NSDictionary *cfg, NSString *prompt) {
-    if (![cfg isKindOfClass:NSDictionary.class] || !prompt.length) {
+static const NSUInteger kDeepSeekMaxImages = 4;
+static const long long kDeepSeekMaxInputImageBytes = 25LL * 1024LL * 1024LL;
+static const NSUInteger kDeepSeekTargetCompressedBytes = 350 * 1024;
+
+static NSString *ResolveSafeAttachmentPath(id rawPath, unsigned long long *outOrigSize) {
+    if (outOrigSize) *outOrigSize = 0;
+    if (![rawPath isKindOfClass:NSString.class]) return nil;
+    NSString *pathStr = (NSString *)rawPath;
+    if (!pathStr.length || [pathStr rangeOfString:@"\0"].location != NSNotFound) return nil;
+
+    NSString *stdPath = [pathStr stringByStandardizingPath];
+    if (!stdPath.length) return nil;
+
+    char realBuf[PATH_MAX];
+    if (!realpath(stdPath.fileSystemRepresentation, realBuf)) return nil;
+
+    NSString *canon = [[NSFileManager defaultManager] stringWithFileSystemRepresentation:realBuf length:strlen(realBuf)];
+    if (!canon.length) return nil;
+
+    BOOL allowedPrefix =
+        [canon hasPrefix:@"/var/mobile/Library/SMS/Attachments/"] ||
+        [canon hasPrefix:@"/private/var/mobile/Library/SMS/Attachments/"] ||
+        [canon hasPrefix:@"/var/mobile/Media/"] ||
+        [canon hasPrefix:@"/private/var/mobile/Media/"] ||
+        [canon hasPrefix:@"/tmp/"] ||
+        [canon hasPrefix:@"/private/tmp/"];
+    if (!allowedPrefix) return nil;
+
+    struct stat st;
+    if (stat(realBuf, &st) != 0 || !S_ISREG(st.st_mode)) return nil;
+    if (st.st_size <= 0 || st.st_size > kDeepSeekMaxInputImageBytes) return nil;
+
+    if (outOrigSize) *outOrigSize = (unsigned long long)st.st_size;
+    return canon;
+}
+
+static NSData *EncodeCGImageAsJPEG(CGImageRef image, double quality) {
+    if (!image) return nil;
+    NSMutableData *out = [NSMutableData data];
+    CGImageDestinationRef dest = CGImageDestinationCreateWithData((__bridge CFMutableDataRef)out, kUTTypeJPEG, 1, NULL);
+    if (!dest) return nil;
+    NSDictionary *opts = @{ (__bridge NSString *)kCGImageDestinationLossyCompressionQuality: @(quality) };
+    CGImageDestinationAddImage(dest, image, (__bridge CFDictionaryRef)opts);
+    BOOL ok = CGImageDestinationFinalize(dest);
+    CFRelease(dest);
+    return (ok && out.length > 0) ? out : nil;
+}
+
+static NSData *CompressImageFileAtPath(NSString *canonPath) {
+    NSURL *fileURL = [NSURL fileURLWithPath:canonPath];
+    if (!fileURL) return nil;
+    NSDictionary *srcOpts = @{ (__bridge NSString *)kCGImageSourceShouldCache: @NO };
+    CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)fileURL, (__bridge CFDictionaryRef)srcOpts);
+    if (!src) return nil;
+    if (CGImageSourceGetCount(src) == 0) {
+        CFRelease(src);
+        return nil;
+    }
+
+    NSDictionary *opts1280 = @{
+        (__bridge NSString *)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+        (__bridge NSString *)kCGImageSourceCreateThumbnailWithTransform: @YES,
+        (__bridge NSString *)kCGImageSourceThumbnailMaxPixelSize: @1280
+    };
+    CGImageRef thumb1280 = CGImageSourceCreateThumbnailAtIndex(src, 0, (__bridge CFDictionaryRef)opts1280);
+    NSData *bestData = nil;
+    if (thumb1280) {
+        const double qualities[] = { 0.75, 0.55, 0.40 };
+        for (size_t i = 0; i < sizeof(qualities) / sizeof(qualities[0]); i++) {
+            NSData *cand = EncodeCGImageAsJPEG(thumb1280, qualities[i]);
+            if (cand.length > 0) {
+                bestData = cand;
+                if (cand.length <= kDeepSeekTargetCompressedBytes) {
+                    break;
+                }
+            }
+        }
+        CGImageRelease(thumb1280);
+    }
+
+    if (!bestData || bestData.length > kDeepSeekTargetCompressedBytes) {
+        NSDictionary *opts800 = @{
+            (__bridge NSString *)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+            (__bridge NSString *)kCGImageSourceCreateThumbnailWithTransform: @YES,
+            (__bridge NSString *)kCGImageSourceThumbnailMaxPixelSize: @800
+        };
+        CGImageRef thumb800 = CGImageSourceCreateThumbnailAtIndex(src, 0, (__bridge CFDictionaryRef)opts800);
+        if (thumb800) {
+            NSData *fallback = EncodeCGImageAsJPEG(thumb800, 0.40);
+            if (fallback.length > 0 && (!bestData || fallback.length < bestData.length)) {
+                bestData = fallback;
+            }
+            CGImageRelease(thumb800);
+        }
+    }
+
+    CFRelease(src);
+    return bestData;
+}
+
+static NSArray *CompressImagesFromPaths(NSArray *imagePaths) {
+    if (![imagePaths isKindOfClass:NSArray.class] || !imagePaths.count) return @[];
+    NSMutableArray *dataURLs = [NSMutableArray arrayWithCapacity:kDeepSeekMaxImages];
+    NSUInteger inspected = 0;
+    for (id raw in imagePaths) {
+        if (inspected >= kDeepSeekMaxImages || dataURLs.count >= kDeepSeekMaxImages) break;
+        inspected++;
+        unsigned long long origSize = 0;
+        NSString *canon = ResolveSafeAttachmentPath(raw, &origSize);
+        if (!canon) continue;
+        @autoreleasepool {
+            NSData *jpegData = CompressImageFileAtPath(canon);
+            if (jpegData.length > 0) {
+                NSLog(@"AirImessage7 image compressed: orig=%llu bytes -> jpeg=%lu bytes",
+                      origSize, (unsigned long)jpegData.length);
+                NSString *b64 = [jpegData base64EncodedStringWithOptions:0];
+                if (b64.length > 0) {
+                    [dataURLs addObject:[NSString stringWithFormat:@"data:image/jpeg;base64,%@", b64]];
+                }
+            }
+        }
+    }
+    if (inspected > 0) {
+        NSLog(@"AirImessage7 image batch prepared: count=%lu/%lu",
+              (unsigned long)dataURLs.count, (unsigned long)inspected);
+    }
+    return dataURLs;
+}
+
+static NSString *CallDeepSeekAPI(NSDictionary *cfg, NSString *prompt, NSArray *imageDataURLs) {
+    NSString *cleanPrompt = [prompt isKindOfClass:NSString.class]
+        ? [prompt stringByReplacingOccurrencesOfString:@"\uFFFC" withString:@""]
+        : @"";
+    NSString *trimmedPrompt = [cleanPrompt stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (imageDataURLs.count > 0 && !trimmedPrompt.length) {
+        cleanPrompt = @"请分析这张图片并用简洁的 Markdown 回复。";
+    }
+    if (![cfg isKindOfClass:NSDictionary.class] || (!cleanPrompt.length && !imageDataURLs.count)) {
         return @"DeepSeek 请求参数无效。";
     }
     NSString *rawUrl = [cfg[@"llmUrl"] isKindOfClass:NSString.class] ? cfg[@"llmUrl"] : @"";
@@ -179,12 +320,27 @@ static NSString *CallDeepSeekAPI(NSDictionary *cfg, NSString *prompt) {
         return @"DeepSeek 配置错误：llmModel 无效。";
     }
 
+    id userContent = cleanPrompt;
+    if (imageDataURLs.count > 0) {
+        NSMutableArray *parts = [NSMutableArray arrayWithCapacity:1 + imageDataURLs.count];
+        [parts addObject:@{@"type": @"text", @"text": cleanPrompt}];
+        for (NSString *dataURL in imageDataURLs) {
+            if ([dataURL isKindOfClass:NSString.class] && dataURL.length > 0) {
+                [parts addObject:@{
+                    @"type": @"image_url",
+                    @"image_url": @{@"url": dataURL}
+                }];
+            }
+        }
+        userContent = parts;
+    }
+
     const NSTimeInterval timeoutSec = 60.0;
     NSDictionary *payload = @{
         @"model": model,
         @"messages": @[
             @{@"role": @"system", @"content": kDeepSeekSystemPrompt},
-            @{@"role": @"user", @"content": prompt}
+            @{@"role": @"user", @"content": userContent}
         ],
         @"stream": @NO
     };
@@ -283,11 +439,15 @@ static NSString *HandleCommand(NSData *data, JSContext *js, int clientFd) {
     if (!data) return nil;
     id request = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
     if (![request isKindOfClass:NSDictionary.class]) return nil;
-    NSString *account = request[@"account"], *text = request[@"text"];
+    NSString *account = request[@"account"];
+    NSString *text = [request[@"text"] isKindOfClass:NSString.class] ? request[@"text"] : @"";
     NSString *action = [request[@"action"] isKindOfClass:NSString.class] ? request[@"action"] : nil;
+    NSArray *imagePaths = [request[@"imagePaths"] isKindOfClass:NSArray.class] ? request[@"imagePaths"] : nil;
     if (![account isKindOfClass:NSString.class]) return nil;
-    BOOL isInitAction = ([account isEqualToString:@"deepseek@airimessage7"] && [action isEqualToString:@"init"]);
-    if (!isInitAction && (![text isKindOfClass:NSString.class] || !text.length)) return nil;
+    BOOL isDeepSeek = [account isEqualToString:@"deepseek@airimessage7"];
+    BOOL isInitAction = (isDeepSeek && [action isEqualToString:@"init"]);
+    BOOL hasImages = (isDeepSeek && imagePaths.count > 0);
+    if (!isInitAction && !hasImages && !text.length) return nil;
     if (![[NSString stringWithContentsOfFile:STATE encoding:NSUTF8StringEncoding error:nil] boolValue]) return nil;
 
     if ([account isEqualToString:@"test@airimessage7"]) {
@@ -297,7 +457,7 @@ static NSString *HandleCommand(NSData *data, JSContext *js, int clientFd) {
         return TruncateUTF8ForFrame(md);
     }
 
-    if ([account isEqualToString:@"deepseek@airimessage7"]) {
+    if (isDeepSeek) {
         SetTimeoutsSeconds(clientFd, 70);
         BOOL err = NO;
         NSString *current = EnsureAndReadFile(DEEPSEEK_CONFIG_PATH, kDefaultDeepSeekJson, 0600, &err);
@@ -306,7 +466,7 @@ static NSString *HandleCommand(NSData *data, JSContext *js, int clientFd) {
             return current;
         }
         pthread_mutex_lock(&gJsMutex);
-        NSDictionary *result = [[js[@"configCommand"] callWithArguments:@[account, text, current]] toDictionary];
+        NSDictionary *result = [[js[@"configCommand"] callWithArguments:@[account, text, current, @(hasImages)]] toDictionary];
         pthread_mutex_unlock(&gJsMutex);
 
         if (result[@"write"]) {
@@ -320,7 +480,14 @@ static NSString *HandleCommand(NSData *data, JSContext *js, int clientFd) {
         if ([result[@"callDeepSeek"] boolValue]) {
             NSDictionary *cfg = [result[@"config"] isKindOfClass:NSDictionary.class] ? result[@"config"] : nil;
             NSString *prompt = [result[@"prompt"] isKindOfClass:NSString.class] ? result[@"prompt"] : text;
-            return CallDeepSeekAPI(cfg, prompt);
+            NSArray *imageDataURLs = nil;
+            if (hasImages) {
+                imageDataURLs = CompressImagesFromPaths(imagePaths);
+                if (!imageDataURLs.count) {
+                    return @"未能读取或压缩所选图片，请确认图片格式有效后重试。";
+                }
+            }
+            return CallDeepSeekAPI(cfg, prompt, imageDataURLs);
         }
         return result[@"reply"] ?: result[@"error"] ?: @"配置校验失败。";
     }

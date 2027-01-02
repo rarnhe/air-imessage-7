@@ -766,3 +766,49 @@ double air_richtext_quantize_width(double width) {
     }
     return bucket;
 }
+
+void air_code_card_compute_vertical_bounds(double first_line_top,
+                                           double first_glyph_baseline_y,
+                                           double last_line_top,
+                                           double last_glyph_baseline_y,
+                                           double font_ascender,
+                                           double font_descender,
+                                           double top_pad,
+                                           double bottom_pad,
+                                           double *out_card_top,
+                                           double *out_card_bottom) {
+    double safe_first_top = air_is_finite_double(first_line_top) ? first_line_top : 0.0;
+    double safe_last_top = air_is_finite_double(last_line_top) ? last_line_top : safe_first_top;
+    double safe_asc = (air_is_finite_double(font_ascender) && font_ascender > 0.0) ? font_ascender : 11.0;
+    double safe_desc = air_is_finite_double(font_descender) ? font_descender : -3.5;
+    if (safe_desc > 0.0) {
+        safe_desc = -safe_desc;
+    }
+    double safe_first_base = (air_is_finite_double(first_glyph_baseline_y) && first_glyph_baseline_y > 0.01)
+        ? first_glyph_baseline_y
+        : safe_asc;
+    double safe_last_base = (air_is_finite_double(last_glyph_baseline_y) && last_glyph_baseline_y > 0.01)
+        ? last_glyph_baseline_y
+        : safe_asc;
+    double safe_tpad = (air_is_finite_double(top_pad) && top_pad >= 0.0) ? top_pad : 6.0;
+    double safe_bpad = (air_is_finite_double(bottom_pad) && bottom_pad >= 0.0) ? bottom_pad : 7.0;
+
+    double first_glyph_top = safe_first_top + safe_first_base - safe_asc;
+    double last_glyph_bottom = safe_last_top + safe_last_base - safe_desc;
+
+    double card_top = first_glyph_top - safe_tpad;
+    if ((first_glyph_top - safe_first_top) >= 10.0 && card_top < safe_first_top + 4.0) {
+        card_top = safe_first_top + 4.0;
+    }
+    double card_bottom = last_glyph_bottom + safe_bpad;
+    if (card_bottom < card_top + 4.0) {
+        card_bottom = card_top + 4.0;
+    }
+
+    if (out_card_top) {
+        *out_card_top = card_top;
+    }
+    if (out_card_bottom) {
+        *out_card_bottom = card_bottom;
+    }
+}

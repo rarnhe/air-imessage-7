@@ -122,8 +122,29 @@ for (const badCurrent of [
     assert.ok(res.error && !res.reply && !res.callDeepSeek && !res.write, badCurrent);
 }
 
+/* #225 Req 3: hasImages 4th argument bypasses JSON config parsing for multimodal DeepSeek requests */
+{
+    assert.equal(command(deepseek, '', dsEmpty, true).reply, dsEmpty);
+    assert.equal(command(deepseek, '描述这张图片', dsEmpty, true).reply, dsEmpty);
+
+    for (const imgPrompt of ['', null, '分析这张图', '{broken}', '{"llmModel":"deepseek-chat"}']) {
+        const res = command(deepseek, imgPrompt, dsWithKey, true);
+        assert.equal(res.callDeepSeek, true);
+        assert.deepEqual(JSON.parse(JSON.stringify(res.config)), JSON.parse(dsWithKey));
+        assert.equal(res.prompt, typeof imgPrompt === 'string' ? imgPrompt : '');
+        assert.equal(res.write, undefined);
+        assert.equal(res.reply, undefined);
+        assert.equal(res.error, undefined);
+    }
+
+    /* hasImages=false preserves normal JSON config update/rejection behavior */
+    const patchRes = command(deepseek, '{"llmModel":"deepseek-chat"}', dsWithKey, false);
+    assert.equal(JSON.parse(patchRes.write).llmModel, 'deepseek-chat');
+    assert.ok(command(deepseek, '{broken}', dsWithKey, false).error);
+}
+
 /* Non-config accounts remain ignored */
 assert.equal(command('test@airimessage7', 'hello', dsEmpty), null);
 
-console.log('[PASS] configuration accounts, reads, writes, deepseek 3-field rules, isolation and rejection');
+console.log('[PASS] configuration accounts, reads, writes, deepseek 3-field + hasImages rules, isolation and rejection');
 

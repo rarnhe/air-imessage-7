@@ -274,6 +274,15 @@ static void test_deepseek_and_test_accounts_and_timeouts(void) {
     assert(imb_should_intercept_outgoing_for_account(false, true, "deepseek@airimessage7", NULL, "hi") == false);
     assert(imb_should_intercept_outgoing_for_account(true, true, "test@airimessage7", NULL, "") == false);
 
+    /* #225 Req 3: Attachment-aware outgoing interception (allows empty/U+FFFC text when image attached) */
+    assert(imb_should_intercept_outgoing_with_attachments(true, true, "deepseek@airimessage7", NULL, "", true) == true);
+    assert(imb_should_intercept_outgoing_with_attachments(true, true, "deepseek@airimessage7", NULL, NULL, true) == true);
+    assert(imb_should_intercept_outgoing_with_attachments(true, true, NULL, "iMessage;-;mailto:DeepSeek@AirImessage7", "", true) == true);
+    assert(imb_should_intercept_outgoing_with_attachments(true, true, "deepseek@airimessage7", NULL, "", false) == false);
+    assert(imb_should_intercept_outgoing_with_attachments(false, true, "deepseek@airimessage7", NULL, "analyze", true) == false);
+    assert(imb_should_intercept_outgoing_with_attachments(true, true, "friend@icloud.com", NULL, "", true) == false);
+    assert(imb_should_intercept_outgoing_with_attachments(true, false, "friend@icloud.com", NULL, "", true) == true);
+
     /* IPC timeout policy: 65s for deepseek@airimessage7, 3s for everything else */
     assert(imb_account_ipc_timeout_sec("deepseek@airimessage7") == 65);
     assert(imb_account_ipc_timeout_sec("DeepSeek@AirImessage7") == 65);

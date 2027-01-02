@@ -61,6 +61,12 @@ bool imb_should_intercept_outgoing_for_account(bool bridge_enabled,
                                                const char *recipient,
                                                const char *chat_guid,
                                                const char *text);
+bool imb_should_intercept_outgoing_with_attachments(bool bridge_enabled,
+                                                    bool has_real_account,
+                                                    const char *recipient,
+                                                    const char *chat_guid,
+                                                    const char *text,
+                                                    bool has_attachments);
 uint64_t imb_compute_outgoing_delivered_flags(uint64_t existing_flags);
 
 #ifdef __cplusplus

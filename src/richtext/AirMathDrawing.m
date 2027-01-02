@@ -77,7 +77,7 @@ static void AirAddRoundedRectPath(CGContextRef ctx, CGRect rect, CGFloat radius)
 static void AirDrawCodeBlockLangBadge(CGContextRef ctx,
                                       NSString *lang,
                                       CGRect cardRect,
-                                      CGFloat firstLineMinY,
+                                      CGFloat firstGlyphCenterY,
                                       BOOL isLightText) {
     if (!ctx || ![lang isKindOfClass:[NSString class]] || lang.length == 0) {
         return;
@@ -111,7 +111,7 @@ static void AirDrawCodeBlockLangBadge(CGContextRef ctx,
     double lineW = CTLineGetTypographicBounds(line, &ascent, &descent, &leading);
     if (isfinite(lineW) && lineW > 0.0 && lineW < cardRect.size.width - 16.0) {
         CGFloat x = CGRectGetMaxX(cardRect) - 8.0 - (CGFloat)lineW;
-        CGFloat baselineY = firstLineMinY + ascent + 1.0;
+        CGFloat baselineY = firstGlyphCenterY + (ascent - descent) * 0.5;
         CGFloat minBase = CGRectGetMinY(cardRect) + 3.0 + ascent;
         CGFloat maxBase = CGRectGetMaxY(cardRect) - 3.0 - descent;
         if (baselineY < minBase) baselineY = minBase;
@@ -226,7 +226,10 @@ static void AirDrawCodeBlockCardsInGlyphRange(NSLayoutManager *lm,
             }
 
             BOOL hasRect = NO;
-            CGFloat minX = 0.0, maxX = 0.0, minY = 0.0, maxY = 0.0;
+            CGFloat minX = 0.0, maxX = 0.0;
+            double firstLineTop = 0.0, lastLineTop = 0.0;
+            NSUInteger firstGlyphIdx = NSNotFound;
+            NSUInteger lastGlyphIdx = NSNotFound;
             NSUInteger g = blockGlyphRange.location;
             NSUInteger gEnd = NSMaxRange(blockGlyphRange);
             while (g < gEnd && g < curGlyphTotal) {
@@ -237,24 +240,30 @@ static void AirDrawCodeBlockCardsInGlyphRange(NSLayoutManager *lm,
                 }
                 NSRange lineGlyphs = NSMakeRange(NSNotFound, 0);
                 CGRect lineRect = [lm lineFragmentRectForGlyphAtIndex:g effectiveRange:&lineGlyphs];
-                CGRect usedRect = [lm lineFragmentUsedRectForGlyphAtIndex:g effectiveRange:NULL];
                 if (isfinite(lineRect.origin.x) && isfinite(lineRect.origin.y) &&
                     isfinite(lineRect.size.width) && lineRect.size.width > 1.0) {
-                    CGFloat usedH = (isfinite(usedRect.size.height) && usedRect.size.height > 0.0)
-                        ? usedRect.size.height
-                        : lineRect.size.height;
                     CGFloat lx0 = origin.x + lineRect.origin.x;
                     CGFloat lx1 = lx0 + lineRect.size.width;
-                    CGFloat ly0 = origin.y + lineRect.origin.y;
-                    CGFloat ly1 = ly0 + usedH;
+                    double lineTop = (double)origin.y + (double)lineRect.origin.y;
                     if (!hasRect) {
-                        minX = lx0; maxX = lx1; minY = ly0; maxY = ly1;
+                        minX = lx0;
+                        maxX = lx1;
+                        firstLineTop = lineTop;
+                        lastLineTop = lineTop;
+                        firstGlyphIdx = g;
+                        lastGlyphIdx = g;
                         hasRect = YES;
                     } else {
                         if (lx0 < minX) minX = lx0;
                         if (lx1 > maxX) maxX = lx1;
-                        if (ly0 < minY) minY = ly0;
-                        if (ly1 > maxY) maxY = ly1;
+                        if (lineTop < firstLineTop) {
+                            firstLineTop = lineTop;
+                            firstGlyphIdx = g;
+                        }
+                        if (lineTop >= lastLineTop) {
+                            lastLineTop = lineTop;
+                            lastGlyphIdx = g;
+                        }
                     }
                 }
                 if (lineGlyphs.location != NSNotFound && lineGlyphs.length > 0 && NSMaxRange(lineGlyphs) > g) {
@@ -264,23 +273,44 @@ static void AirDrawCodeBlockCardsInGlyphRange(NSLayoutManager *lm,
                 }
             }
 
-            if (!hasRect || maxX <= minX + 4.0 || maxY <= minY) {
+            if (!hasRect || maxX <= minX + 4.0 ||
+                firstGlyphIdx == NSNotFound || lastGlyphIdx == NSNotFound) {
                 return;
             }
+
+            CGPoint firstGlyphLoc = [lm locationForGlyphAtIndex:firstGlyphIdx];
+            CGPoint lastGlyphLoc = [lm locationForGlyphAtIndex:lastGlyphIdx];
+            id rawFont = [ts attribute:NSFontAttributeName atIndex:fullBlockCharRange.location effectiveRange:NULL];
+            double fontAsc = ([rawFont isKindOfClass:[UIFont class]] && [(UIFont *)rawFont ascender] > 0.0)
+                ? (double)[(UIFont *)rawFont ascender]
+                : 11.0;
+            double fontDesc = ([rawFont isKindOfClass:[UIFont class]])
+                ? (double)[(UIFont *)rawFont descender]
+                : -3.5;
+
+            double cardTopD = 0.0, cardBottomD = 0.0;
+            air_code_card_compute_vertical_bounds(firstLineTop,
+                                                  (double)firstGlyphLoc.y,
+                                                  lastLineTop,
+                                                  (double)lastGlyphLoc.y,
+                                                  fontAsc,
+                                                  fontDesc,
+                                                  6.0,
+                                                  7.0,
+                                                  &cardTopD,
+                                                  &cardBottomD);
 
             NSDictionary *meta = (NSDictionary *)fullVal;
             id rawLang = meta[@"lang"];
             NSString *lang = ([rawLang isKindOfClass:[NSString class]]) ? (NSString *)rawLang : @"";
             BOOL isLightText = [meta[@"isLightText"] boolValue];
 
-            /* Symmetric compact 4pt top/bottom padding keeps card clear of neighboring lines */
-            CGFloat topPad = 4.0;
-            CGFloat bottomPad = 4.0;
-            CGFloat cardTop = minY - topPad;
+            CGFloat cardTop = (CGFloat)cardTopD;
+            CGFloat cardBottom = (CGFloat)cardBottomD;
             if (cardTop < origin.y) {
                 cardTop = origin.y;
             }
-            CGRect cardRect = CGRectMake(minX, cardTop, maxX - minX, (maxY + bottomPad) - cardTop);
+            CGRect cardRect = CGRectMake(minX, cardTop, maxX - minX, cardBottom - cardTop);
             if (!isfinite(cardRect.origin.x) || !isfinite(cardRect.origin.y) ||
                 !isfinite(cardRect.size.width) || !isfinite(cardRect.size.height) ||
                 cardRect.size.width <= 4.0 || cardRect.size.height <= 4.0) {
@@ -308,7 +338,11 @@ static void AirDrawCodeBlockCardsInGlyphRange(NSLayoutManager *lm,
             CGContextRestoreGState(ctx);
 
             if (lang.length > 0) {
-                AirDrawCodeBlockLangBadge(ctx, lang, cardRect, minY, isLightText);
+                double safeFirstBase = (isfinite(firstGlyphLoc.y) && firstGlyphLoc.y > 0.01)
+                    ? (double)firstGlyphLoc.y
+                    : fontAsc;
+                CGFloat firstGlyphCenterY = (CGFloat)(firstLineTop + safeFirstBase - (fontAsc + fontDesc) * 0.5);
+                AirDrawCodeBlockLangBadge(ctx, lang, cardRect, firstGlyphCenterY, isLightText);
             }
         }];
     } @catch (NSException *ex) {

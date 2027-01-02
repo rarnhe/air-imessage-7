@@ -11,7 +11,7 @@
 extern "C" {
 #endif
 
-#define AIR_RICHTEXT_RENDER_VERSION 3u
+#define AIR_RICHTEXT_RENDER_VERSION 4u
 
 #define AIR_MATH_FONTS_DIR APP_RUNTIME_DIR "/fonts"
 #define AIR_MATH_DEFAULT_FONT_NAME "latinmodern-math"

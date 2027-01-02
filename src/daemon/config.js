@@ -1,5 +1,5 @@
 // ES5, evaluated by JavaScriptCore. Message text is data and never evaluated.
-function configCommand(account, input, current) {
+function configCommand(account, input, current, hasImages) {
     "use strict";
     function object(x) { return x !== null && typeof x === "object" && !Array.isArray(x); }
     function string(x) { return typeof x === "string"; }
@@ -62,9 +62,10 @@ function configCommand(account, input, current) {
     }
     var invalid = {error:"配置格式错误，未修改。"};
     if (account === "deepseek@airimessage7") {
+        var withImages = hasImages === true;
         var trimmed = trimStr(input);
         var dsConfig;
-        if (trimmed.length >= 2 && trimmed.charAt(0) === "{" && trimmed.charAt(trimmed.length - 1) === "}") {
+        if (!withImages && trimmed.length >= 2 && trimmed.charAt(0) === "{" && trimmed.charAt(trimmed.length - 1) === "}") {
             try {
                 var dsPatch = JSON.parse(trimmed);
                 if (!fields(dsPatch, deepseek) || !Object.keys(dsPatch).length) return invalid;
@@ -93,7 +94,7 @@ function configCommand(account, input, current) {
         if (trimStr(dsConfig.llmApiKey).length === 0) {
             return {reply:current};
         }
-        return {callDeepSeek:true, config:dsConfig, prompt:input};
+        return {callDeepSeek:true, config:dsConfig, prompt:string(input) ? input : ""};
     }
 
     var validate = account === "config@airbanner7" ? banner :
