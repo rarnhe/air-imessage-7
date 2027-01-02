@@ -314,7 +314,7 @@ static void test_vector_drawing_gates_and_top_inset_clamp(void) {
     double bad_base = air_math_compute_clamped_baseline_y(NAN, NAN, NAN, 14.0, 6.0, false);
     assert(isfinite(bad_base) && near_eq(bad_base, 14.0, 1e-9));
 
-    /* Bug 2: First-line heading / math attachment top alignment inset clamping */
+    /* Bug 2 + #211 Req 2: First-line heading converges to min(orig, 4.0) while math clamps to 0.0 */
     assert(air_richtext_should_clamp_top_alignment_inset(false, 20.0, 16.0, true) == false);
     assert(air_richtext_should_clamp_top_alignment_inset(true, 16.0, 16.0, false) == false);
     assert(air_richtext_should_clamp_top_alignment_inset(true, 16.5, 16.0, false) == false);
@@ -322,13 +322,29 @@ static void test_vector_drawing_gates_and_top_inset_clamp(void) {
     assert(air_richtext_should_clamp_top_alignment_inset(true, 16.0, 16.0, true) == true);  /* math on first line */
     assert(air_richtext_should_clamp_top_alignment_inset(true, NAN, 16.0, false) == false);
 
-    assert(near_eq(air_richtext_adjust_top_alignment_inset(4.5, true, 20.0, 16.0, false), 0.0, 1e-9));
+    assert(near_eq(air_richtext_adjust_top_alignment_inset(4.5, true, 20.0, 16.0, false), 4.0, 1e-9));
+    assert(near_eq(air_richtext_adjust_top_alignment_inset(8.0, true, 20.0, 16.0, false), 4.0, 1e-9));
+    assert(near_eq(air_richtext_adjust_top_alignment_inset(3.0, true, 20.0, 16.0, false), 3.0, 1e-9));
     assert(near_eq(air_richtext_adjust_top_alignment_inset(4.5, true, 16.0, 16.0, true), 0.0, 1e-9));
+    assert(near_eq(air_richtext_adjust_top_alignment_inset(4.5, true, 20.0, 16.0, true), 0.0, 1e-9));
     assert(near_eq(air_richtext_adjust_top_alignment_inset(4.5, true, 16.0, 16.0, false), 4.5, 1e-9));
     assert(near_eq(air_richtext_adjust_top_alignment_inset(4.5, false, 20.0, 16.0, true), 4.5, 1e-9));
     assert(near_eq(air_richtext_adjust_top_alignment_inset(0.0, true, 20.0, 16.0, false), 0.0, 1e-9));
     assert(near_eq(air_richtext_adjust_top_alignment_inset(-2.0, true, 20.0, 16.0, false), -2.0, 1e-9));
     assert(near_eq(air_richtext_adjust_top_alignment_inset(NAN, true, 20.0, 16.0, false), 0.0, 1e-9));
+
+    /* #211 Req 4: 32pt width bucketing (min 120pt) collapses repeated layout widths */
+    assert(near_eq(air_richtext_quantize_width(0.0), 0.0, 1e-9));
+    assert(near_eq(air_richtext_quantize_width(-20.0), 0.0, 1e-9));
+    assert(near_eq(air_richtext_quantize_width(NAN), 0.0, 1e-9));
+    assert(near_eq(air_richtext_quantize_width(INFINITY), 0.0, 1e-9));
+    assert(near_eq(air_richtext_quantize_width(80.0), 120.0, 1e-9));
+    assert(near_eq(air_richtext_quantize_width(120.0), 120.0, 1e-9));
+    assert(near_eq(air_richtext_quantize_width(127.9), 120.0, 1e-9));
+    assert(near_eq(air_richtext_quantize_width(128.0), 128.0, 1e-9));
+    assert(near_eq(air_richtext_quantize_width(260.0), 256.0, 1e-9));
+    assert(near_eq(air_richtext_quantize_width(532.0), 512.0, 1e-9));
+    assert(near_eq(air_richtext_quantize_width(540.0), 512.0, 1e-9));
 }
 
 int main(void) {

@@ -359,7 +359,10 @@ static void AirAppendInlineTextSegment(NSMutableAttributedString *outAttr,
         if (mr.isDisplay && outAttr.length > 0) {
             NSString *existingStr = outAttr.string;
             if (![existingStr hasSuffix:@"\n"]) {
-                [outAttr appendAttributedString:[[NSAttributedString alloc] initWithString:@"\n"]];
+                NSMutableDictionary *nlAttrs = [NSMutableDictionary dictionaryWithCapacity:2];
+                if (defaultFont) nlAttrs[NSFontAttributeName] = defaultFont;
+                if (defaultColor) nlAttrs[NSForegroundColorAttributeName] = defaultColor;
+                [outAttr appendAttributedString:[[NSAttributedString alloc] initWithString:@"\n" attributes:nlAttrs]];
             }
         }
 
@@ -411,7 +414,10 @@ static void AirAppendInlineTextSegment(NSMutableAttributedString *outAttr,
             }
             if (nextPos < textLen) {
                 if (text[nextPos] != '\n') {
-                    [outAttr appendAttributedString:[[NSAttributedString alloc] initWithString:@"\n"]];
+                    NSMutableDictionary *nlAttrs = [NSMutableDictionary dictionaryWithCapacity:2];
+                    if (defaultFont) nlAttrs[NSFontAttributeName] = defaultFont;
+                    nlAttrs[NSParagraphStyleAttributeName] = dispStyle;
+                    [outAttr appendAttributedString:[[NSAttributedString alloc] initWithString:@"\n" attributes:nlAttrs]];
                 }
                 cursor = nextPos;
                 continue;
@@ -528,14 +534,21 @@ static void AirAppendInlineTextSegment(NSMutableAttributedString *outAttr,
             if (tab) [tabStops addObject:tab];
         }
 
+        CGFloat bodyMinLineHeight = ceil(baseFont.lineHeight + 2.0);
+        CGFloat bodyLineSpacing = 3.0;
         NSMutableParagraphStyle *rowStyle = [[NSMutableParagraphStyle alloc] init];
         rowStyle.tabStops = tabStops;
-        rowStyle.lineSpacing = 2.0;
+        rowStyle.minimumLineHeight = bodyMinLineHeight;
+        rowStyle.lineSpacing = bodyLineSpacing;
         rowStyle.paragraphSpacing = 3.0;
 
         for (size_t r = 0; r < rowCount; r++) {
             if (r > 0) {
-                [outAttr appendAttributedString:[[NSAttributedString alloc] initWithString:@"\n"]];
+                [outAttr appendAttributedString:[[NSAttributedString alloc] initWithString:@"\n"
+                                                                                attributes:@{
+                                                                                    NSFontAttributeName: baseFont,
+                                                                                    NSParagraphStyleAttributeName: rowStyle
+                                                                                }]];
             }
             NSUInteger rowStart = outAttr.length;
             NSArray *rowCells = renderedRows[r];
@@ -554,7 +567,8 @@ static void AirAppendInlineTextSegment(NSMutableAttributedString *outAttr,
                 NSAttributedString *div = [[NSAttributedString alloc] initWithString:@"\n────────────────────"
                                                                           attributes:@{
                                                                               NSFontAttributeName: smallMono,
-                                                                              NSForegroundColorAttributeName: sepColor
+                                                                              NSForegroundColorAttributeName: sepColor,
+                                                                              NSParagraphStyleAttributeName: rowStyle
                                                                           }];
                 [outAttr appendAttributedString:div];
             }
@@ -565,9 +579,13 @@ static void AirAppendInlineTextSegment(NSMutableAttributedString *outAttr,
         size_t startRow = headerCells ? 1 : 0;
         if (startRow >= rowCount) startRow = 0;
 
+        CGFloat bodyMinLineHeight = ceil(baseFont.lineHeight + 2.0);
+        CGFloat bodyLineSpacing = 3.0;
         NSMutableParagraphStyle *cardStyle = [[NSMutableParagraphStyle alloc] init];
         cardStyle.firstLineHeadIndent = 6.0;
         cardStyle.headIndent = 14.0;
+        cardStyle.minimumLineHeight = bodyMinLineHeight;
+        cardStyle.lineSpacing = bodyLineSpacing;
         cardStyle.paragraphSpacing = 2.0;
 
         for (size_t r = startRow; r < rowCount; r++) {
@@ -575,14 +593,19 @@ static void AirAppendInlineTextSegment(NSMutableAttributedString *outAttr,
                 NSAttributedString *div = [[NSAttributedString alloc] initWithString:@"\n──────────\n"
                                                                           attributes:@{
                                                                               NSFontAttributeName: smallMono,
-                                                                              NSForegroundColorAttributeName: sepColor
+                                                                              NSForegroundColorAttributeName: sepColor,
+                                                                              NSParagraphStyleAttributeName: cardStyle
                                                                           }];
                 [outAttr appendAttributedString:div];
             }
             NSArray *rowCells = renderedRows[r];
             for (size_t c = 0; c < colCount; c++) {
                 if (c > 0) {
-                    [outAttr appendAttributedString:[[NSAttributedString alloc] initWithString:@"\n"]];
+                    [outAttr appendAttributedString:[[NSAttributedString alloc] initWithString:@"\n"
+                                                                                    attributes:@{
+                                                                                        NSFontAttributeName: baseFont,
+                                                                                        NSParagraphStyleAttributeName: cardStyle
+                                                                                    }]];
                 }
                 NSUInteger lineStart = outAttr.length;
                 if (headerCells && r > 0 && c < headerCells.count && [(NSAttributedString *)headerCells[c] length] > 0) {
@@ -621,6 +644,11 @@ static void AirAppendInlineTextSegment(NSMutableAttributedString *outAttr,
         if (outStats) outStats->usedFastPath = YES;
         return nil;
     }
+    if (context && AirRichTextIsDeepSeekAccount(context.chatIdentifier) &&
+        AirRichTextTextIsPureJSONObject(rawText)) {
+        if (outStats) outStats->usedFastPath = YES;
+        return nil;
+    }
 
     const char *utf8 = [rawText UTF8String];
     if (!utf8) {
@@ -639,21 +667,47 @@ static void AirAppendInlineTextSegment(NSMutableAttributedString *outAttr,
         return nil;
     }
 
+    BOOL allowDiskCache = !AirRichTextTextIsPureJSONObject(rawText);
     AirRichTextCache *cache = [AirRichTextCache sharedCache];
     NSString *mdCacheKey = [cache markdownCacheKeyForText:rawText];
     AirParsedMarkdownDoc *parsedObj = mdCacheKey ? (AirParsedMarkdownDoc *)[cache markdownIntermediateForKey:mdCacheKey] : nil;
 
     if (!parsedObj || ![parsedObj isKindOfClass:[AirParsedMarkdownDoc class]]) {
         air_md_doc_t rawDoc;
-        if (!air_md_parse(utf8, &rawDoc)) {
-            if (outStats) outStats->usedFastPath = YES;
-            return nil;
+        memset(&rawDoc, 0, sizeof(rawDoc));
+        BOOL loadedFromDisk = NO;
+
+        if (allowDiskCache && mdCacheKey) {
+            NSData *diskData = [cache diskMarkdownDataForKey:mdCacheKey];
+            if (diskData.length > 0 &&
+                air_md_doc_deserialize((const uint8_t *)diskData.bytes, diskData.length, &rawDoc)) {
+                loadedFromDisk = YES;
+            }
+        }
+
+        if (!loadedFromDisk) {
+            if (!air_md_parse(utf8, &rawDoc)) {
+                if (outStats) outStats->usedFastPath = YES;
+                return nil;
+            }
         }
         if (rawDoc.used_fast_path || rawDoc.block_count == 0) {
             air_md_doc_free(&rawDoc);
             if (outStats) outStats->usedFastPath = YES;
             return nil;
         }
+
+        if (!loadedFromDisk && allowDiskCache && mdCacheKey) {
+            uint8_t *serBuf = NULL;
+            size_t serLen = 0;
+            if (air_md_doc_serialize(&rawDoc, &serBuf, &serLen) && serBuf && serLen > 0) {
+                NSData *serData = [NSData dataWithBytesNoCopy:serBuf length:serLen freeWhenDone:YES];
+                [cache setDiskMarkdownData:serData forKey:mdCacheKey];
+            } else {
+                free(serBuf);
+            }
+        }
+
         parsedObj = [[AirParsedMarkdownDoc alloc] initWithDoc:&rawDoc];
         if (mdCacheKey && parsedObj) {
             NSUInteger cost = (NSUInteger)(utf8Len + parsedObj->_doc.block_count * 64u);
@@ -674,10 +728,14 @@ static void AirAppendInlineTextSegment(NSMutableAttributedString *outAttr,
     UIFont *monoFont = AirMonospaceFontWithSize(MAX(11.0, baseFont.pointSize - 1.5));
     UIFont *codeBlockFont = AirMonospaceFontWithSize(MAX(10.5, baseFont.pointSize - 2.0));
     UIColor *codeBgColor = AirEffectiveCodeBackgroundColor(isLightText);
+    UIColor *codeCardTextColor = [UIColor colorWithRed:0.95 green:0.96 blue:0.98 alpha:1.0];
     UIColor *linkColor = AirEffectiveLinkColor(isLightText);
     UIColor *quoteColor = [baseColor colorWithAlphaComponent:0.92];
     UIColor *quoteBarColor = [baseColor colorWithAlphaComponent:(isLightText ? 0.65 : 0.45)];
     UIColor *hrColor = [baseColor colorWithAlphaComponent:(isLightText ? 0.45 : 0.30)];
+
+    CGFloat bodyMinLineHeight = ceil(baseFont.lineHeight + 2.0);
+    CGFloat bodyLineSpacing = 3.0;
 
     NSMutableAttributedString *result = [[NSMutableAttributedString alloc] init];
     AirMarkdownParseStats localStats;
@@ -692,10 +750,9 @@ static void AirAppendInlineTextSegment(NSMutableAttributedString *outAttr,
 
     for (size_t i = 0; i < doc->block_count; i++) {
         const air_md_block_t *blk = &doc->blocks[i];
-        if (i > 0) {
-            [result appendAttributedString:[[NSAttributedString alloc] initWithString:@"\n"]];
-        }
         NSUInteger blockStart = result.length;
+        UIFont *blockSepFont = baseFont;
+        NSParagraphStyle *blockSepStyle = nil;
 
         switch (blk->type) {
             case AIR_MD_BLOCK_HEADING: {
@@ -723,39 +780,58 @@ static void AirAppendInlineTextSegment(NSMutableAttributedString *outAttr,
                                               containsDisplayMath:&hasDisp];
                 [result appendAttributedString:body];
 
-                {
-                    NSMutableParagraphStyle *pStyle = [[NSMutableParagraphStyle alloc] init];
-                    pStyle.minimumLineHeight = ceil(hFont.lineHeight + 4.0);
-                    pStyle.paragraphSpacingBefore = (i == 0) ? 0.0 : 4.0;
-                    pStyle.paragraphSpacing = 5.0;
-                    if (blk->quote_depth > 0) {
-                        pStyle.firstLineHeadIndent = (CGFloat)(blk->quote_depth * 10);
-                        pStyle.headIndent = (CGFloat)(blk->quote_depth * 10);
-                    }
-                    NSRange br = NSMakeRange(blockStart, result.length - blockStart);
-                    AirApplyDefaultParagraphStyle(result, br, pStyle);
-                    (void)hasDisp;
+                NSMutableParagraphStyle *pStyle = [[NSMutableParagraphStyle alloc] init];
+                pStyle.minimumLineHeight = ceil(hFont.lineHeight + 1.0);
+                pStyle.paragraphSpacingBefore = (i == 0) ? 0.0 : 4.0;
+                pStyle.paragraphSpacing = 5.0;
+                if (blk->quote_depth > 0) {
+                    pStyle.firstLineHeadIndent = (CGFloat)(blk->quote_depth * 10);
+                    pStyle.headIndent = (CGFloat)(blk->quote_depth * 10);
                 }
+                NSRange br = NSMakeRange(blockStart, result.length - blockStart);
+                AirApplyDefaultParagraphStyle(result, br, pStyle);
+                blockSepFont = hFont;
+                blockSepStyle = pStyle;
+                (void)hasDisp;
                 break;
             }
 
             case AIR_MD_BLOCK_CODE: {
                 NSString *codeStr = AirNSStringFromUTF8Bytes(blk->text, blk->text_len);
                 if (codeStr.length == 0) codeStr = @" ";
-                NSMutableDictionary *cAttrs = [NSMutableDictionary dictionaryWithCapacity:3];
-                cAttrs[NSFontAttributeName] = codeBlockFont;
-                cAttrs[NSForegroundColorAttributeName] = baseColor;
-                cAttrs[NSBackgroundColorAttributeName] = codeBgColor;
+                NSString *upperLang = @"";
+                if (blk->code_lang && blk->code_lang[0] != '\0') {
+                    NSString *rawLang = [NSString stringWithUTF8String:blk->code_lang];
+                    if (rawLang) {
+                        rawLang = [rawLang stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                        if (rawLang.length > 24) {
+                            rawLang = [rawLang substringToIndex:24];
+                        }
+                        if (rawLang.length > 0) {
+                            upperLang = [rawLang uppercaseString];
+                        }
+                    }
+                }
 
                 NSMutableParagraphStyle *cStyle = [[NSMutableParagraphStyle alloc] init];
-                cStyle.firstLineHeadIndent = 6.0;
-                cStyle.headIndent = 6.0;
-                cStyle.tailIndent = -6.0;
-                cStyle.paragraphSpacingBefore = (i == 0) ? 0.0 : 3.0;
-                cStyle.paragraphSpacing = 4.0;
-                cAttrs[NSParagraphStyleAttributeName] = cStyle;
+                cStyle.firstLineHeadIndent = 14.0;
+                cStyle.headIndent = 14.0;
+                cStyle.tailIndent = -14.0;
+                cStyle.lineSpacing = 3.0;
+                cStyle.minimumLineHeight = ceil(codeBlockFont.lineHeight + 2.0);
+                cStyle.paragraphSpacingBefore = (upperLang.length > 0) ? 18.0 : 12.0;
+                cStyle.paragraphSpacing = 10.0;
 
+                NSDictionary *cardMeta = @{ @"lang": upperLang };
+                NSDictionary *cAttrs = @{
+                    NSFontAttributeName: codeBlockFont,
+                    NSForegroundColorAttributeName: codeCardTextColor,
+                    NSParagraphStyleAttributeName: cStyle,
+                    kAirRichTextCodeBlockAttributeName: cardMeta
+                };
                 [result appendAttributedString:[[NSAttributedString alloc] initWithString:codeStr attributes:cAttrs]];
+                blockSepFont = codeBlockFont;
+                blockSepStyle = cStyle;
                 break;
             }
 
@@ -788,15 +864,17 @@ static void AirAppendInlineTextSegment(NSMutableAttributedString *outAttr,
                                               containsDisplayMath:&hasDisp];
                 [result appendAttributedString:body];
 
-                {
-                    NSMutableParagraphStyle *qStyle = [[NSMutableParagraphStyle alloc] init];
-                    qStyle.firstLineHeadIndent = (CGFloat)((depth - 1) * 10.0 + 2.0);
-                    qStyle.headIndent = indent;
-                    qStyle.paragraphSpacing = 3.0;
-                    NSRange br = NSMakeRange(blockStart, result.length - blockStart);
-                    AirApplyDefaultParagraphStyle(result, br, qStyle);
-                    (void)hasDisp;
-                }
+                NSMutableParagraphStyle *qStyle = [[NSMutableParagraphStyle alloc] init];
+                qStyle.firstLineHeadIndent = (CGFloat)((depth - 1) * 10.0 + 2.0);
+                qStyle.headIndent = indent;
+                qStyle.minimumLineHeight = bodyMinLineHeight;
+                qStyle.lineSpacing = bodyLineSpacing;
+                qStyle.paragraphSpacing = 3.0;
+                NSRange br = NSMakeRange(blockStart, result.length - blockStart);
+                AirApplyDefaultParagraphStyle(result, br, qStyle);
+                blockSepFont = baseFont;
+                blockSepStyle = qStyle;
+                (void)hasDisp;
                 break;
             }
 
@@ -841,15 +919,17 @@ static void AirAppendInlineTextSegment(NSMutableAttributedString *outAttr,
                                               containsDisplayMath:&hasDisp];
                 [result appendAttributedString:body];
 
-                {
-                    NSMutableParagraphStyle *lStyle = [[NSMutableParagraphStyle alloc] init];
-                    lStyle.firstLineHeadIndent = blk->list_continuation ? headIndent : baseIndent;
-                    lStyle.headIndent = headIndent;
-                    lStyle.paragraphSpacing = 2.0;
-                    NSRange br = NSMakeRange(blockStart, result.length - blockStart);
-                    AirApplyDefaultParagraphStyle(result, br, lStyle);
-                    (void)hasDisp;
-                }
+                NSMutableParagraphStyle *lStyle = [[NSMutableParagraphStyle alloc] init];
+                lStyle.firstLineHeadIndent = blk->list_continuation ? headIndent : baseIndent;
+                lStyle.headIndent = headIndent;
+                lStyle.minimumLineHeight = bodyMinLineHeight;
+                lStyle.lineSpacing = bodyLineSpacing;
+                lStyle.paragraphSpacing = 2.0;
+                NSRange br = NSMakeRange(blockStart, result.length - blockStart);
+                AirApplyDefaultParagraphStyle(result, br, lStyle);
+                blockSepFont = baseFont;
+                blockSepStyle = lStyle;
+                (void)hasDisp;
                 break;
             }
 
@@ -865,6 +945,8 @@ static void AirAppendInlineTextSegment(NSMutableAttributedString *outAttr,
                                                                              NSParagraphStyleAttributeName: hrStyle
                                                                          }];
                 [result appendAttributedString:hr];
+                blockSepFont = hrFont;
+                blockSepStyle = hrStyle;
                 break;
             }
 
@@ -881,6 +963,12 @@ static void AirAppendInlineTextSegment(NSMutableAttributedString *outAttr,
                                                       formulaCounter:&formulaCounter
                                                                stats:&localStats];
                 [result appendAttributedString:tblAttr];
+                NSMutableParagraphStyle *tStyle = [[NSMutableParagraphStyle alloc] init];
+                tStyle.minimumLineHeight = bodyMinLineHeight;
+                tStyle.lineSpacing = bodyLineSpacing;
+                tStyle.paragraphSpacing = 3.0;
+                blockSepFont = baseFont;
+                blockSepStyle = tStyle;
                 break;
             }
 
@@ -903,16 +991,24 @@ static void AirAppendInlineTextSegment(NSMutableAttributedString *outAttr,
                                               containsDisplayMath:&hasDisp];
                 [result appendAttributedString:body];
 
-                {
-                    NSMutableParagraphStyle *pStyle = [[NSMutableParagraphStyle alloc] init];
-                    pStyle.lineSpacing = 1.5;
-                    pStyle.paragraphSpacing = (i + 1 < doc->block_count) ? 4.0 : 0.0;
-                    NSRange br = NSMakeRange(blockStart, result.length - blockStart);
-                    AirApplyDefaultParagraphStyle(result, br, pStyle);
-                    (void)hasDisp;
-                }
+                NSMutableParagraphStyle *pStyle = [[NSMutableParagraphStyle alloc] init];
+                pStyle.minimumLineHeight = bodyMinLineHeight;
+                pStyle.lineSpacing = bodyLineSpacing;
+                pStyle.paragraphSpacing = (i + 1 < doc->block_count) ? 4.0 : 0.0;
+                NSRange br = NSMakeRange(blockStart, result.length - blockStart);
+                AirApplyDefaultParagraphStyle(result, br, pStyle);
+                blockSepFont = baseFont;
+                blockSepStyle = pStyle;
+                (void)hasDisp;
                 break;
             }
+        }
+
+        if (i + 1 < doc->block_count) {
+            NSMutableDictionary *sepAttrs = [NSMutableDictionary dictionaryWithCapacity:2];
+            if (blockSepFont) sepAttrs[NSFontAttributeName] = blockSepFont;
+            if (blockSepStyle) sepAttrs[NSParagraphStyleAttributeName] = blockSepStyle;
+            [result appendAttributedString:[[NSAttributedString alloc] initWithString:@"\n" attributes:sepAttrs]];
         }
     }
 

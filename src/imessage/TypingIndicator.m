@@ -345,10 +345,23 @@ static void CheckDisplay(unsigned ticket) {
         if (!Reconcile()) return;
         if (!typing_move(&state, ticket, TypingLayer, TypingShrinking) &&
             !typing_move(&state, ticket, TypingCell, TypingShrinking)) return;
-        if ([indicator respondsToSelector:@selector(startShrinkAnimation)]) [indicator startShrinkAnimation];
+        if (indicator) {
+            [CATransaction begin];
+            [CATransaction setCompletionBlock:^{
+                if (ticket == state.generation && state.phase == TypingShrinking) {
+                    Finish(@"completed");
+                }
+            }];
+            if ([indicator respondsToSelector:@selector(startShrinkAnimation)]) {
+                [indicator startShrinkAnimation];
+            }
+            [CATransaction setDisableActions:YES];
+            indicator.opacity = 0.0f;
+            [CATransaction commit];
+        }
         RestoreTranscriptInset(YES);
         ReleaseMessage(YES);
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 260 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
             if (ticket == state.generation && state.phase == TypingShrinking) Finish(@"completed");
         });
     });

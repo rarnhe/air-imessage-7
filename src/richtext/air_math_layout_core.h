@@ -168,6 +168,8 @@ double air_richtext_adjust_top_alignment_inset(double orig_top_inset,
                                                double base_font_size,
                                                bool first_line_has_math_attachment);
 
+double air_richtext_quantize_width(double width);
+
 #ifdef __cplusplus
 }
 #endif

@@ -11,7 +11,7 @@
 extern "C" {
 #endif
 
-#define AIR_RICHTEXT_RENDER_VERSION 1u
+#define AIR_RICHTEXT_RENDER_VERSION 2u
 
 #define AIR_MATH_FONTS_DIR APP_RUNTIME_DIR "/fonts"
 #define AIR_MATH_DEFAULT_FONT_NAME "latinmodern-math"
@@ -146,6 +146,7 @@ extern NSString *const kAirRichTextRenderedAttributeName;
 extern NSString *const kAirRichTextSourceTextAttributeName;
 extern NSString *const kAirRichTextAvailableWidthAttributeName;
 extern NSString *const kAirRichTextRenderVersionAttributeName;
+extern NSString *const kAirRichTextCodeBlockAttributeName;
 
 extern BOOL AirRichTextIsProtectedConfigAccount(NSString *identifier);
 extern BOOL AirRichTextIsDeepSeekAccount(NSString *identifier);

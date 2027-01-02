@@ -585,13 +585,132 @@ static void test_user_testmd_sample_and_pure_json(void) {
     assert(air_should_bypass_richtext_for_conversation("test@airimessage7", "{\"a\":1}", 7) == false);
 }
 
+static void test_ast_serialization_and_native_html_to_md(void) {
+    /* 1. Pure-native HTML to Markdown (zero WebKit NSHTMLTextDocumentType) */
+    assert(air_richtext_html_to_markdown_alloc(NULL) == NULL);
+    const char *html =
+        "<h1>标题</h1>"
+        "<p>Hello <b>bold</b>, <em>italic</em> &amp; <code>x^2</code></p>"
+        "<pre>$E=mc^2$</pre>"
+        "<ul><li>Item 1</li></ul>"
+        "<a href=\"https://example.com\">ok</a>"
+        "<a href=\"javascript:alert(1)\">bad</a>"
+        "<script>evil()</script>";
+    char *md = air_richtext_html_to_markdown_alloc(html);
+    assert(md != NULL);
+    assert(strstr(md, "# 标题") != NULL);
+    assert(strstr(md, "**bold**") != NULL);
+    assert(strstr(md, "*italic*") != NULL);
+    assert(strstr(md, "`x^2`") != NULL);
+    assert(strstr(md, "```") != NULL);
+    assert(strstr(md, "- Item 1") != NULL);
+    assert(strstr(md, "[ok](https://example.com)") != NULL);
+    assert(strstr(md, "javascript:") == NULL);
+    assert(strstr(md, "evil()") == NULL);
+    free(md);
+
+    /* 2. Fenced code block code_lang propagation + L2 AST binary round-trip */
+    const char *rich_sample =
+        "# 一元二次方程与混合测试\n\n"
+        "公式 $a^2+b^2=c^2$ 与 **粗体**。\n\n"
+        "$$\nx=\\frac{-b\\pm\\sqrt{b^2-4ac}}{2a}\n$$\n\n"
+        "| Col1 | Col2 |\n"
+        "| :--- | ---: |\n"
+        "| [link](https://example.org) | $y=2$ |\n\n"
+        "```tex\n$E=mc^2$\n```\n\n"
+        "```\nplain code\n```\n";
+
+    air_md_doc_t doc;
+    assert(air_md_parse(rich_sample, &doc) == true);
+    assert(doc.heading_count == 1);
+    assert(doc.code_block_count == 2);
+    assert(doc.table_count == 1);
+    assert(doc.link_count == 1);
+    assert(doc.inline_math_count == 2);
+    assert(doc.display_math_count == 1);
+
+    /* Verify code_lang is "tex" on first code block and NULL/empty on second */
+    int seen_tex = 0, seen_plain_code = 0;
+    for (size_t i = 0; i < doc.block_count; i++) {
+        if (doc.blocks[i].type == AIR_MD_BLOCK_CODE) {
+            if (doc.blocks[i].code_lang && strcmp(doc.blocks[i].code_lang, "tex") == 0) {
+                seen_tex++;
+                assert(strstr(doc.blocks[i].text, "$E=mc^2$") != NULL);
+            } else {
+                seen_plain_code++;
+                assert(!doc.blocks[i].code_lang || doc.blocks[i].code_lang[0] == '\0');
+            }
+        }
+    }
+    assert(seen_tex == 1 && seen_plain_code == 1);
+
+    uint8_t *bin = NULL;
+    size_t bin_len = 0;
+    assert(air_md_doc_serialize(&doc, &bin, &bin_len) == true);
+    assert(bin != NULL && bin_len > 41u);
+
+    air_md_doc_t doc2;
+    assert(air_md_doc_deserialize(bin, bin_len, &doc2) == true);
+    assert(doc2.block_count == doc.block_count);
+    assert(doc2.heading_count == doc.heading_count);
+    assert(doc2.code_block_count == doc.code_block_count);
+    assert(doc2.table_count == doc.table_count);
+    assert(doc2.link_count == doc.link_count);
+    assert(doc2.inline_math_count == doc.inline_math_count);
+    assert(doc2.display_math_count == doc.display_math_count);
+    assert(doc2.used_fast_path == doc.used_fast_path);
+    assert(doc_has_math_latex(&doc2, false, "a^2+b^2=c^2"));
+    assert(doc_has_math_latex(&doc2, false, "y=2"));
+    assert(doc_has_math_latex(&doc2, true, "x=\\frac{-b\\pm\\sqrt{b^2-4ac}}{2a}"));
+
+    int seen_tex2 = 0;
+    for (size_t i = 0; i < doc2.block_count; i++) {
+        if (doc2.blocks[i].type == AIR_MD_BLOCK_CODE && doc2.blocks[i].code_lang &&
+            strcmp(doc2.blocks[i].code_lang, "tex") == 0) {
+            seen_tex2++;
+        }
+    }
+    assert(seen_tex2 == 1);
+    air_md_doc_free(&doc2);
+
+    /* 3. Rejection of corrupted magic, old renderVersion, truncated, and trailing bytes */
+    assert(air_md_doc_deserialize(NULL, 0, &doc2) == false);
+    assert(air_md_doc_deserialize(bin, 20, &doc2) == false);
+
+    uint8_t *bad = (uint8_t *)malloc(bin_len + 1u);
+    assert(bad != NULL);
+
+    /* Bad magic */
+    memcpy(bad, bin, bin_len);
+    bad[0] = 'X';
+    assert(air_md_doc_deserialize(bad, bin_len, &doc2) == false);
+
+    /* Stale renderVersion (bytes 8..11 != AIR_RICHTEXT_RENDER_VERSION) */
+    memcpy(bad, bin, bin_len);
+    bad[8] ^= 0x01u;
+    assert(air_md_doc_deserialize(bad, bin_len, &doc2) == false);
+
+    /* Truncated buffer */
+    assert(air_md_doc_deserialize(bin, bin_len - 5u, &doc2) == false);
+
+    /* Trailing unexpected byte */
+    memcpy(bad, bin, bin_len);
+    bad[bin_len] = 0xAAu;
+    assert(air_md_doc_deserialize(bad, bin_len + 1u, &doc2) == false);
+
+    free(bad);
+    free(bin);
+    air_md_doc_free(&doc);
+}
+
 int main(void) {
     test_group1_markdown();
     test_group2_math_syntax();
     test_group3_mixed_layout();
     test_group4_edge_inputs();
     test_user_testmd_sample_and_pure_json();
+    test_ast_serialization_and_native_html_to_md();
     test_group7_stress();
-    printf("[PASS] test_richtext_core: all Markdown, LaTeX math, mixed, edge-case, and stress assertions passed.\n");
+    printf("[PASS] test_richtext_core: all Markdown, LaTeX math, mixed, edge-case, AST-cache, and stress assertions passed.\n");
     return 0;
 }

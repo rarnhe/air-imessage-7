@@ -367,6 +367,9 @@ static id AirAttrAtZero(NSAttributedString *attrStr, NSString *attrName) {
     return [attrStr attribute:attrName atIndex:0 effectiveRange:NULL];
 }
 
+static CGFloat gLastKnownScreenBucketWidth = 0.0;
+static BOOL gInSizeThatFits = NO;
+
 static CGFloat AirComputeAvailableTextWidth(id view, CGFloat proposedOuterWidth, BOOL isDirectTextView) {
     UITextView *tv = AirBalloonTextViewForObject(view);
     CGFloat w = proposedOuterWidth;
@@ -387,12 +390,15 @@ static CGFloat AirComputeAvailableTextWidth(id view, CGFloat proposedOuterWidth,
     }
 
     if (w <= 1.0) {
-        /* kAirMeasuredTargetWidthKey already stores inner availableWidth (post-inset). */
+        /* kAirMeasuredTargetWidthKey already stores quantized inner availableWidth (post-inset). */
         NSNumber *prevInner = objc_getAssociatedObject(view, &kAirMeasuredTargetWidthKey);
         if ([prevInner isKindOfClass:[NSNumber class]] && [prevInner doubleValue] > 40.0) {
-            return (CGFloat)[prevInner doubleValue];
+            return (CGFloat)air_richtext_quantize_width([prevInner doubleValue]);
         }
-        w = (CGFloat)AIR_MATH_DEFAULT_MAX_WIDTH;
+        if (gLastKnownScreenBucketWidth > 40.0) {
+            return gLastKnownScreenBucketWidth;
+        }
+        return (CGFloat)air_richtext_quantize_width(AIR_MATH_DEFAULT_MAX_WIDTH);
     }
 
     if (tv) {
@@ -404,7 +410,13 @@ static CGFloat AirComputeAvailableTextWidth(id view, CGFloat proposedOuterWidth,
         }
     }
 
-    return (w > 40.0) ? w : (CGFloat)AIR_MATH_DEFAULT_MAX_WIDTH;
+    CGFloat bucket = (w > 40.0)
+        ? (CGFloat)air_richtext_quantize_width((double)w)
+        : (CGFloat)air_richtext_quantize_width(AIR_MATH_DEFAULT_MAX_WIDTH);
+    if (bucket > 40.0) {
+        gLastKnownScreenBucketWidth = bucket;
+    }
+    return bucket;
 }
 
 static NSAttributedString *AirOriginalAttributedTextForView(id view, NSAttributedString *candidate) {
@@ -525,9 +537,9 @@ static void AirClearBalloonAssociatedState(id view) {
     objc_setAssociatedObject(view, &kAirMeasuredTargetWidthKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
-static void AirApplyRenderedToTextBalloon(id self, NSAttributedString *rendered) {
+static void AirApplyRenderedToTextBalloon(id self, NSAttributedString *rendered, BOOL allowHyperlinkMutation) {
     if (!rendered) return;
-    if ([self respondsToSelector:@selector(setContainsHyperlink:)]) {
+    if (allowHyperlinkMutation && !gInSizeThatFits && [self respondsToSelector:@selector(setContainsHyperlink:)]) {
         BOOL hasLink = [[AirRichTextRenderer sharedRenderer] attributedStringContainsHyperlink:rendered];
         if (hasLink) {
             [self setContainsHyperlink:YES];
@@ -634,7 +646,7 @@ static void hook_CKTextBalloonView_setAttributedText(id self, SEL _cmd, id attri
     CGFloat availW = AirComputeAvailableTextWidth(self, 0.0, NO);
     NSAttributedString *rendered = AirRenderForView(self, input, availW, NO);
 
-    if (rendered && [self respondsToSelector:@selector(setContainsHyperlink:)]) {
+    if (!gInSizeThatFits && rendered && [self respondsToSelector:@selector(setContainsHyperlink:)]) {
         if ([[AirRichTextRenderer sharedRenderer] attributedStringContainsHyperlink:rendered]) {
             [self setContainsHyperlink:YES];
         }
@@ -654,11 +666,14 @@ static BOOL AirAttributedStringNeedsWidthRefresh(NSAttributedString *cur, CGFloa
         return YES;
     }
     NSNumber *renderedWObj = AirAttrAtZero(cur, kAirRichTextAvailableWidthAttributeName);
-    CGFloat renderedW = [renderedWObj isKindOfClass:[NSNumber class]] ? (CGFloat)[renderedWObj doubleValue] : 0.0;
-    if (renderedW <= 1.0) {
+    double renderedBucket = [renderedWObj isKindOfClass:[NSNumber class]]
+        ? air_richtext_quantize_width([renderedWObj doubleValue])
+        : 0.0;
+    double availBucket = air_richtext_quantize_width((double)availW);
+    if (renderedBucket <= 1.0) {
         return YES;
     }
-    if (availW > renderedW + 2.0) {
+    if (availBucket > renderedBucket + 1.0) {
         return YES;
     }
     __block BOOL exceedsWidth = NO;
@@ -704,7 +719,7 @@ static void hook_CKTextBalloonView_prepareForDisplay(id self, SEL _cmd) {
                 if ([rendered isKindOfClass:[NSAttributedString class]] &&
                     rendered != activeAttr &&
                     ![rendered isEqualToAttributedString:activeAttr]) {
-                    AirApplyRenderedToTextBalloon(self, rendered);
+                    AirApplyRenderedToTextBalloon(self, rendered, NO);
                     activeAttr = rendered;
                 }
             } else {
@@ -830,6 +845,13 @@ static CGSize hook_CKTextBalloonView_sizeThatFitsInsets(id self, SEL _cmd, CGSiz
             : CGSizeZero;
     }
 
+    if (gInSizeThatFits) {
+        return orig_CKTextBalloonView_sizeThatFitsInsets
+            ? orig_CKTextBalloonView_sizeThatFitsInsets(self, _cmd, size, insets)
+            : CGSizeZero;
+    }
+
+    gInSizeThatFits = YES;
     gHookStats.textBalloonMeasureHits++;
     CGFloat availW = AirComputeAvailableTextWidth(self, size.width, NO);
     id rawCur = [self respondsToSelector:@selector(attributedText)] ? [self attributedText] : nil;
@@ -838,7 +860,7 @@ static CGSize hook_CKTextBalloonView_sizeThatFitsInsets(id self, SEL _cmd, CGSiz
     if ([rendered isKindOfClass:[NSAttributedString class]] &&
         rendered != cur &&
         (!cur || ![rendered isEqualToAttributedString:cur])) {
-        AirApplyRenderedToTextBalloon(self, rendered);
+        AirApplyRenderedToTextBalloon(self, rendered, NO);
     }
 
     CGSize outSize = orig_CKTextBalloonView_sizeThatFitsInsets
@@ -855,6 +877,7 @@ static CGSize hook_CKTextBalloonView_sizeThatFitsInsets(id self, SEL _cmd, CGSiz
     if (tv && tv != self) {
         objc_setAssociatedObject(tv, &kAirMeasuredTargetWidthKey, @(availW), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
+    gInSizeThatFits = NO;
 
     UIEdgeInsets resolvedInsets = insets ? *insets : UIEdgeInsetsZero;
     AirRichTextDiagLog(AIR_LOG_TAG_BALLOON_MEASURE,
@@ -912,12 +935,15 @@ static CGSize hook_CKBalloonTextView_sizeThatFitsInsetsSingle(id self,
             : CGSizeZero;
     }
 
+    BOOL wasInSizeThatFits = gInSizeThatFits;
+    gInSizeThatFits = YES;
     gHookStats.balloonTextViewMeasureHits++;
     CGFloat availW = AirComputeAvailableTextWidth(self, size.width, YES);
     id rawCur = [self respondsToSelector:@selector(attributedText)] ? [self attributedText] : nil;
     NSAttributedString *cur = [rawCur isKindOfClass:[NSAttributedString class]] ? (NSAttributedString *)rawCur : nil;
-    NSAttributedString *rendered = AirRenderForView(self, cur, availW, NO);
-    if ([rendered isKindOfClass:[NSAttributedString class]] &&
+    NSAttributedString *rendered = wasInSizeThatFits ? cur : AirRenderForView(self, cur, availW, NO);
+    if (!wasInSizeThatFits &&
+        [rendered isKindOfClass:[NSAttributedString class]] &&
         rendered != cur &&
         (!cur || ![rendered isEqualToAttributedString:cur]) &&
         orig_CKBalloonTextView_setAttributedText) {
@@ -933,6 +959,7 @@ static CGSize hook_CKBalloonTextView_sizeThatFitsInsetsSingle(id self,
     AirConfigureTextViewForRichText(self, finalAttr);
 
     objc_setAssociatedObject(self, &kAirMeasuredTargetWidthKey, @(availW), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    gInSizeThatFits = wasInSizeThatFits;
     AirRichTextDiagLog(AIR_LOG_TAG_BALLOON_MEASURE,
                        @"%@ sizeThatFitsSingle max=(%.1f,%.1f) availW=%.1f -> out=(%.1f,%.1f) single=%d",
                        NSStringFromClass([self class]),

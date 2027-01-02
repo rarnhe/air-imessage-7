@@ -5,22 +5,26 @@
 #import "AirMathRenderer.h"
 #import "AirRichTextCache.h"
 #import "AirTextKitHooks.h"
+#include "air_markdown_core.h"
+#include "air_math_layout_core.h"
 #import "../imessage/Hooks.h"
 
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 NSString *const kAirRichTextRenderedAttributeName = @"AirImessage7RichTextRendered";
 NSString *const kAirRichTextSourceTextAttributeName = @"AirImessage7RichTextSourceText";
 NSString *const kAirRichTextAvailableWidthAttributeName = @"AirImessage7RichTextAvailableWidth";
 NSString *const kAirRichTextRenderVersionAttributeName = @"AirImessage7RichTextRenderVersion";
+NSString *const kAirRichTextCodeBlockAttributeName = @"AirImessage7CodeBlockStyle";
 
 static NSString *const kAirRichTextBaseFontAttrKey = @"AirImessage7RichTextBaseFont";
 static NSString *const kAirRichTextBaseColorAttrKey = @"AirImessage7RichTextBaseColor";
 
-static BOOL gAirRichTextDiagEnabled = YES;
+static BOOL gAirRichTextDiagEnabled = NO;
 static BOOL gAirRichTextDiagInitialized = NO;
 
 static BOOL IsCurrentProcessMobileSMS(void) {
@@ -182,26 +186,6 @@ BOOL AirRichTextColorIsLight(UIColor *color, BOOL fallbackLight) {
 
 @end
 
-static UIFont *AirDeriveHTMLStyledFont(UIFont *baseFont, CGFloat scale, BOOL bold, BOOL italic) {
-    CGFloat sz = (baseFont && baseFont.pointSize > 0.0f) ? (baseFont.pointSize * scale) : (16.0f * scale);
-    if (bold && italic) {
-        UIFontDescriptor *desc = [baseFont.fontDescriptor fontDescriptorWithSymbolicTraits:(UIFontDescriptorTraitBold | UIFontDescriptorTraitItalic)];
-        if (desc) {
-            UIFont *f = [UIFont fontWithDescriptor:desc size:sz];
-            if (f) return f;
-        }
-        return [UIFont boldSystemFontOfSize:sz];
-    }
-    if (bold) {
-        return [UIFont boldSystemFontOfSize:sz];
-    }
-    if (italic) {
-        UIFont *f = [UIFont italicSystemFontOfSize:sz];
-        if (f) return f;
-    }
-    return [UIFont systemFontOfSize:sz];
-}
-
 static BOOL AttributedStringHasNonMathAttachment(NSAttributedString *attr) {
     if (![attr isKindOfClass:[NSAttributedString class]] || attr.length == 0) {
         return NO;
@@ -220,79 +204,42 @@ static BOOL AttributedStringHasNonMathAttachment(NSAttributedString *attr) {
     return foundNonMath;
 }
 
-static NSAttributedString *RenderSanitizedHTMLAttributed(NSString *rawText, AirRichTextRenderContext *context) {
-    if (![NSThread isMainThread] || !rawText || rawText.length == 0) {
+/* Pure-native lightweight HTML rendering via safe HTML->Markdown->md4c (zero WebKit / RunLoop re-entry) */
+static NSAttributedString *RenderSanitizedHTMLAttributed(NSString *rawText,
+                                                         AirRichTextRenderContext *context,
+                                                         AirMarkdownParseStats *outStats) {
+    if (!rawText || rawText.length == 0) {
         return nil;
     }
-    NSString *sanitized = [AirMarkdownParser sanitizeHTMLString:rawText];
-    if (!sanitized || sanitized.length == 0) {
+    const char *utf8 = [rawText UTF8String];
+    if (!utf8 || utf8[0] == '\0') {
         return nil;
     }
-    NSData *htmlData = [sanitized dataUsingEncoding:NSUTF8StringEncoding];
-    if (!htmlData || htmlData.length == 0) {
+    char *mdUtf8 = air_richtext_html_to_markdown_alloc(utf8);
+    if (!mdUtf8 || mdUtf8[0] == '\0') {
+        free(mdUtf8);
         return nil;
     }
-
-    NSError *err = nil;
-    NSAttributedString *parsed = [[NSAttributedString alloc]
-        initWithData:htmlData
-             options:@{
-                 NSDocumentTypeDocumentAttribute: NSHTMLTextDocumentType,
-                 NSCharacterEncodingDocumentAttribute: @(NSUTF8StringEncoding)
-             }
-  documentAttributes:NULL
-               error:&err];
-    if (err || !parsed || parsed.length == 0) {
+    NSString *mdText = [NSString stringWithUTF8String:mdUtf8];
+    free(mdUtf8);
+    if (!mdText || mdText.length == 0) {
         return nil;
     }
 
-    NSMutableAttributedString *mut = [[NSMutableAttributedString alloc] initWithAttributedString:parsed];
-    while (mut.length > 0 && [[mut.string substringFromIndex:mut.length - 1] isEqualToString:@"\n"]) {
-        [mut deleteCharactersInRange:NSMakeRange(mut.length - 1, 1)];
+    NSAttributedString *parsed = [[AirMarkdownParser sharedParser] attributedStringFromMarkdown:mdText
+                                                                                        context:context
+                                                                                          stats:outStats];
+    if (parsed && parsed.length > 0) {
+        return parsed;
     }
-    if (mut.length == 0) return nil;
-
     UIFont *bodyFont = context.baseFont ?: [UIFont systemFontOfSize:16.0f];
     BOOL lightText = context.isLightText;
     UIColor *fg = context.baseTextColor ?: (lightText ? [UIColor whiteColor] : [UIColor darkTextColor]);
-    UIColor *linkColor = lightText
-        ? [UIColor colorWithRed:0.85f green:0.96f blue:1.0f alpha:1.0f]
-        : [UIColor colorWithRed:0.0f green:0.478f blue:1.0f alpha:1.0f];
-
-    NSRange full = NSMakeRange(0, mut.length);
-    [mut enumerateAttributesInRange:full options:0 usingBlock:^(NSDictionary *attrs, NSRange range, BOOL *stop) {
-        (void)stop;
-        id fObj = attrs[NSFontAttributeName];
-        if ([fObj isKindOfClass:[UIFont class]]) {
-            UIFont *f = (UIFont *)fObj;
-            UIFontDescriptorSymbolicTraits traits = f.fontDescriptor.symbolicTraits;
-            BOOL isBold = (traits & UIFontDescriptorTraitBold) != 0;
-            BOOL isItalic = (traits & UIFontDescriptorTraitItalic) != 0;
-            BOOL isMono = (traits & UIFontDescriptorTraitMonoSpace) != 0 ||
-                          ([f.fontName rangeOfString:@"Courier" options:NSCaseInsensitiveSearch].location != NSNotFound) ||
-                          ([f.fontName rangeOfString:@"Menlo" options:NSCaseInsensitiveSearch].location != NSNotFound);
-            CGFloat scale = (f.pointSize > 14.0f) ? (f.pointSize / 12.0f) : 1.0f;
-            if (scale > 1.5f) scale = 1.5f;
-            UIFont *mappedFont = isMono
-                ? ([UIFont fontWithName:@"Menlo-Regular" size:MAX(12.0f, bodyFont.pointSize - 1.5f)] ?: bodyFont)
-                : AirDeriveHTMLStyledFont(bodyFont, scale, isBold, isItalic);
-            [mut addAttribute:NSFontAttributeName value:mappedFont range:range];
-        } else {
-            [mut addAttribute:NSFontAttributeName value:bodyFont range:range];
-        }
-
-        if (attrs[NSLinkAttributeName]) {
-            [mut addAttribute:NSForegroundColorAttributeName value:linkColor range:range];
-        } else {
-            UIColor *c = attrs[NSForegroundColorAttributeName];
-            CGFloat r = 0.0f, g = 0.0f, b = 0.0f, a = 1.0f;
-            BOOL isDefaultBlack = (!c) || ([c getRed:&r green:&g blue:&b alpha:&a] && r < 0.05f && g < 0.05f && b < 0.05f);
-            if (isDefaultBlack) {
-                [mut addAttribute:NSForegroundColorAttributeName value:fg range:range];
-            }
-        }
-    }];
-    return mut;
+    return [[NSAttributedString alloc] initWithString:mdText
+                                           attributes:@{
+                                               NSFontAttributeName: bodyFont,
+                                               NSForegroundColorAttributeName: fg
+                                           }];
 }
 
 @implementation AirRichTextRenderer
@@ -347,8 +294,12 @@ static NSAttributedString *RenderSanitizedHTMLAttributed(NSString *rawText, AirR
     if (![widthNum isKindOfClass:[NSNumber class]]) {
         return YES;
     }
-    CGFloat prevWidth = (CGFloat)[widthNum doubleValue];
-    return fabs((double)(prevWidth - availableWidth)) <= 1.0;
+    double prevBucket = air_richtext_quantize_width([widthNum doubleValue]);
+    double reqBucket = air_richtext_quantize_width((double)availableWidth);
+    if (prevBucket <= 0.0 || reqBucket <= 0.0) {
+        return YES;
+    }
+    return fabs(prevBucket - reqBucket) <= 1.0;
 }
 
 - (NSAttributedString *)renderAttributedString:(NSAttributedString *)input
@@ -372,7 +323,7 @@ static NSAttributedString *RenderSanitizedHTMLAttributed(NSString *rawText, AirR
     }
 
     CGFloat requestedWidth = (context && isfinite(context.availableWidth) && context.availableWidth > 1.0f)
-        ? context.availableWidth
+        ? (CGFloat)air_richtext_quantize_width((double)context.availableWidth)
         : 0.0f;
 
     NSString *rawText = nil;
@@ -447,7 +398,9 @@ static NSAttributedString *RenderSanitizedHTMLAttributed(NSString *rawText, AirR
         }
     }
 
-    CGFloat effectiveWidth = (requestedWidth > 1.0f) ? requestedWidth : (CGFloat)AIR_MATH_DEFAULT_MAX_WIDTH;
+    CGFloat effectiveWidth = (requestedWidth > 1.0f)
+        ? requestedWidth
+        : (CGFloat)air_richtext_quantize_width(AIR_MATH_DEFAULT_MAX_WIDTH);
     AirRichTextRenderContext *effectiveCtx = [AirRichTextRenderContext contextWithBaseFont:baseFont
                                                                                textColor:baseColor
                                                                                 outgoing:(context ? context.isOutgoing : NO)
@@ -468,7 +421,7 @@ static NSAttributedString *RenderSanitizedHTMLAttributed(NSString *rawText, AirR
     memset(&stats, 0, sizeof(stats));
 
     if (kind == AIR_RICHTEXT_KIND_HTML) {
-        rendered = RenderSanitizedHTMLAttributed(rawText, effectiveCtx);
+        rendered = RenderSanitizedHTMLAttributed(rawText, effectiveCtx, &stats);
     } else {
         rendered = [parser attributedStringFromMarkdown:rawText context:effectiveCtx stats:&stats];
     }

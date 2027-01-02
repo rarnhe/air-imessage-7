@@ -2219,3 +2219,572 @@ void air_md_doc_free(air_md_doc_t *doc) {
     free(doc->blocks);
     memset(doc, 0, sizeof(*doc));
 }
+
+/* ==================== Pure-Native Safe HTML to Markdown (Zero WebKit) ==================== */
+
+static bool html_tag_eq(const char *name, size_t len, const char *lit) {
+    size_t l = strlen(lit);
+    return len == l && air_strncasecmp_local(name, lit, l) == 0;
+}
+
+static bool extract_href_attr(const char *attrs, size_t attr_len, const char **out_val, size_t *out_len) {
+    const char *p = attrs;
+    const char *end = attrs + attr_len;
+    while (p < end) {
+        while (p < end && isspace((unsigned char)*p)) p++;
+        if (p >= end) break;
+        const char *ns = p;
+        while (p < end && (isalnum((unsigned char)*p) || *p == '-' || *p == '_')) p++;
+        size_t nl = (size_t)(p - ns);
+        while (p < end && isspace((unsigned char)*p)) p++;
+        const char *vs = NULL;
+        size_t vl = 0;
+        if (p < end && *p == '=') {
+            p++;
+            while (p < end && isspace((unsigned char)*p)) p++;
+            if (p < end && (*p == '"' || *p == '\'')) {
+                char q = *p++;
+                vs = p;
+                while (p < end && *p != q) p++;
+                vl = (size_t)(p - vs);
+                if (p < end && *p == q) p++;
+            } else {
+                vs = p;
+                while (p < end && !isspace((unsigned char)*p) && *p != '>') p++;
+                vl = (size_t)(p - vs);
+            }
+        }
+        if (nl == 4 && air_strncasecmp_local(ns, "href", 4) == 0 && vs && vl > 0 &&
+            is_safe_href_value(vs, vl)) {
+            *out_val = vs;
+            *out_len = vl;
+            return true;
+        }
+    }
+    return false;
+}
+
+char *air_richtext_html_to_markdown_alloc(const char *html) {
+    if (!html) return NULL;
+    char *san = air_richtext_sanitize_html_alloc(html);
+    if (!san) return NULL;
+
+    air_strbuf_t sb = { NULL, 0, 0 };
+    if (!air_strbuf_append(&sb, "", 0)) {
+        free(san);
+        return NULL;
+    }
+
+    char *pending_href = NULL;
+    const char *p = san;
+    while (*p) {
+        if (*p == '<') {
+            const char *q = p + 1;
+            bool is_close = false;
+            if (*q == '/') {
+                is_close = true;
+                q++;
+            }
+            const char *ns = q;
+            while (*q && isalnum((unsigned char)*q)) q++;
+            size_t nl = (size_t)(q - ns);
+            const char *gt = strchr(q, '>');
+            if (!gt || nl == 0) {
+                if (!air_strbuf_append_char(&sb, *p++)) goto oom;
+                continue;
+            }
+            const char *attr_s = q;
+            size_t attr_l = (size_t)(gt - q);
+
+            if (html_tag_eq(ns, nl, "b") || html_tag_eq(ns, nl, "strong")) {
+                if (!air_strbuf_append(&sb, "**", 2)) goto oom;
+            } else if (html_tag_eq(ns, nl, "i") || html_tag_eq(ns, nl, "em")) {
+                if (!air_strbuf_append(&sb, "*", 1)) goto oom;
+            } else if (html_tag_eq(ns, nl, "s") || html_tag_eq(ns, nl, "del")) {
+                if (!air_strbuf_append(&sb, "~~", 2)) goto oom;
+            } else if (html_tag_eq(ns, nl, "code")) {
+                if (!air_strbuf_append(&sb, "`", 1)) goto oom;
+            } else if (html_tag_eq(ns, nl, "pre")) {
+                if (!air_strbuf_append(&sb, is_close ? "\n```\n\n" : "\n```\n", is_close ? 6 : 5)) goto oom;
+            } else if (html_tag_eq(ns, nl, "br")) {
+                if (!air_strbuf_append(&sb, "\n", 1)) goto oom;
+            } else if (html_tag_eq(ns, nl, "hr")) {
+                if (!air_strbuf_append(&sb, "\n---\n", 5)) goto oom;
+            } else if (html_tag_eq(ns, nl, "p") || html_tag_eq(ns, nl, "div")) {
+                if (is_close) {
+                    if (!air_strbuf_append(&sb, "\n\n", 2)) goto oom;
+                } else if (sb.len > 0 && sb.buf[sb.len - 1] != '\n') {
+                    if (!air_strbuf_append(&sb, "\n", 1)) goto oom;
+                }
+            } else if (html_tag_eq(ns, nl, "li")) {
+                if (!is_close) {
+                    if (sb.len > 0 && sb.buf[sb.len - 1] != '\n') {
+                        if (!air_strbuf_append(&sb, "\n", 1)) goto oom;
+                    }
+                    if (!air_strbuf_append(&sb, "- ", 2)) goto oom;
+                } else {
+                    if (!air_strbuf_append(&sb, "\n", 1)) goto oom;
+                }
+            } else if (html_tag_eq(ns, nl, "blockquote")) {
+                if (!is_close) {
+                    if (sb.len > 0 && sb.buf[sb.len - 1] != '\n') {
+                        if (!air_strbuf_append(&sb, "\n", 1)) goto oom;
+                    }
+                    if (!air_strbuf_append(&sb, "> ", 2)) goto oom;
+                } else {
+                    if (!air_strbuf_append(&sb, "\n\n", 2)) goto oom;
+                }
+            } else if (nl == 2 && (ns[0] == 'h' || ns[0] == 'H') && ns[1] >= '1' && ns[1] <= '6') {
+                if (!is_close) {
+                    if (sb.len > 0 && sb.buf[sb.len - 1] != '\n') {
+                        if (!air_strbuf_append(&sb, "\n", 1)) goto oom;
+                    }
+                    int lvl = ns[1] - '0';
+                    for (int k = 0; k < lvl; k++) {
+                        if (!air_strbuf_append_char(&sb, '#')) goto oom;
+                    }
+                    if (!air_strbuf_append_char(&sb, ' ')) goto oom;
+                } else {
+                    if (!air_strbuf_append(&sb, "\n\n", 2)) goto oom;
+                }
+            } else if (html_tag_eq(ns, nl, "a")) {
+                if (!is_close) {
+                    const char *hv = NULL;
+                    size_t hl = 0;
+                    free(pending_href);
+                    pending_href = NULL;
+                    if (extract_href_attr(attr_s, attr_l, &hv, &hl)) {
+                        pending_href = air_strdup_range(hv, hl);
+                        if (!air_strbuf_append_char(&sb, '[')) goto oom;
+                    }
+                } else if (pending_href) {
+                    if (!air_strbuf_append(&sb, "](", 2) ||
+                        !air_strbuf_append(&sb, pending_href, strlen(pending_href)) ||
+                        !air_strbuf_append_char(&sb, ')')) {
+                        goto oom;
+                    }
+                    free(pending_href);
+                    pending_href = NULL;
+                }
+            }
+            p = gt + 1;
+            continue;
+        }
+
+        if (*p == '&') {
+            if (strncmp(p, "&amp;", 5) == 0) {
+                if (!air_strbuf_append_char(&sb, '&')) goto oom;
+                p += 5;
+                continue;
+            }
+            if (strncmp(p, "&lt;", 4) == 0) {
+                if (!air_strbuf_append_char(&sb, '<')) goto oom;
+                p += 4;
+                continue;
+            }
+            if (strncmp(p, "&gt;", 4) == 0) {
+                if (!air_strbuf_append_char(&sb, '>')) goto oom;
+                p += 4;
+                continue;
+            }
+            if (strncmp(p, "&quot;", 6) == 0) {
+                if (!air_strbuf_append_char(&sb, '"')) goto oom;
+                p += 6;
+                continue;
+            }
+            if (strncmp(p, "&#39;", 5) == 0 || strncmp(p, "&apos;", 6) == 0) {
+                if (!air_strbuf_append_char(&sb, '\'')) goto oom;
+                p += (p[1] == '#') ? 5 : 6;
+                continue;
+            }
+            if (strncmp(p, "&nbsp;", 6) == 0) {
+                if (!air_strbuf_append_char(&sb, ' ')) goto oom;
+                p += 6;
+                continue;
+            }
+        }
+
+        if (!air_strbuf_append_char(&sb, *p++)) goto oom;
+    }
+
+    while (sb.len > 0 && (sb.buf[sb.len - 1] == '\n' || sb.buf[sb.len - 1] == ' ')) {
+        sb.buf[--sb.len] = '\0';
+    }
+    free(pending_href);
+    free(san);
+    return sb.buf;
+
+oom:
+    free(pending_href);
+    free(san);
+    free(sb.buf);
+    return NULL;
+}
+
+/* ==================== Versioned AST Binary Serialization (L2 Disk Cache) ==================== */
+
+#define AIR_MD_BIN_MAGIC_0 'A'
+#define AIR_MD_BIN_MAGIC_1 'I'
+#define AIR_MD_BIN_MAGIC_2 'M'
+#define AIR_MD_BIN_MAGIC_3 'D'
+#define AIR_MD_BIN_FORMAT_VERSION 1u
+#define AIR_MD_BIN_NULL_STR 0xFFFFFFFFu
+#define AIR_MD_BIN_MAX_BLOCKS 4096u
+#define AIR_MD_BIN_MAX_SPANS 4096u
+#define AIR_MD_BIN_MAX_ROWS 512u
+#define AIR_MD_BIN_MAX_COLS 64u
+#define AIR_MD_BIN_MAX_STR_LEN 65536u
+
+typedef struct {
+    uint8_t *buf;
+    size_t len;
+    size_t cap;
+} air_binbuf_t;
+
+static bool binbuf_write(air_binbuf_t *b, const void *data, size_t n) {
+    if (!b) return false;
+    if (n > SIZE_MAX - b->len) return false;
+    size_t needed = b->len + n;
+    if (needed > b->cap) {
+        size_t ncap = b->cap ? b->cap : 256u;
+        while (ncap < needed) {
+            if (ncap > SIZE_MAX / 2u) {
+                ncap = needed;
+                break;
+            }
+            ncap *= 2u;
+        }
+        uint8_t *nb = (uint8_t *)realloc(b->buf, ncap);
+        if (!nb) return false;
+        b->buf = nb;
+        b->cap = ncap;
+    }
+    if (n > 0 && data) {
+        memcpy(b->buf + b->len, data, n);
+        b->len += n;
+    }
+    return true;
+}
+
+static bool binbuf_write_u8(air_binbuf_t *b, uint8_t v) {
+    return binbuf_write(b, &v, 1u);
+}
+
+static bool binbuf_write_u32(air_binbuf_t *b, uint32_t v) {
+    uint8_t tmp[4];
+    tmp[0] = (uint8_t)(v & 0xFFu);
+    tmp[1] = (uint8_t)((v >> 8) & 0xFFu);
+    tmp[2] = (uint8_t)((v >> 16) & 0xFFu);
+    tmp[3] = (uint8_t)((v >> 24) & 0xFFu);
+    return binbuf_write(b, tmp, 4u);
+}
+
+static bool binbuf_write_nullable_str(air_binbuf_t *b, const char *s) {
+    if (!s) {
+        return binbuf_write_u32(b, AIR_MD_BIN_NULL_STR);
+    }
+    size_t l = strlen(s);
+    if (l > AIR_MD_BIN_MAX_STR_LEN) return false;
+    if (!binbuf_write_u32(b, (uint32_t)l)) return false;
+    return (l == 0) ? true : binbuf_write(b, s, l);
+}
+
+static bool binbuf_write_sized_str(air_binbuf_t *b, const char *s, size_t len) {
+    if (!s) {
+        return binbuf_write_u32(b, 0u);
+    }
+    if (len > AIR_MD_BIN_MAX_STR_LEN) return false;
+    if (!binbuf_write_u32(b, (uint32_t)len)) return false;
+    return (len == 0) ? true : binbuf_write(b, s, len);
+}
+
+static bool binbuf_write_spans(air_binbuf_t *b, const air_md_span_t *spans, size_t count) {
+    if (count > AIR_MD_BIN_MAX_SPANS) return false;
+    if (!binbuf_write_u32(b, (uint32_t)count)) return false;
+    for (size_t i = 0; i < count; i++) {
+        const air_md_span_t *sp = &spans[i];
+        if (!binbuf_write_u32(b, (uint32_t)sp->offset) ||
+            !binbuf_write_u32(b, (uint32_t)sp->length) ||
+            !binbuf_write_u32(b, (uint32_t)sp->style) ||
+            !binbuf_write_nullable_str(b, sp->url) ||
+            !binbuf_write_nullable_str(b, sp->latex)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool air_md_doc_serialize(const air_md_doc_t *doc, uint8_t **out_buf, size_t *out_len) {
+    if (!doc || !out_buf || !out_len) return false;
+    *out_buf = NULL;
+    *out_len = 0;
+    if (doc->block_count > AIR_MD_BIN_MAX_BLOCKS) return false;
+
+    air_binbuf_t b = { NULL, 0, 0 };
+    uint8_t magic[4] = { AIR_MD_BIN_MAGIC_0, AIR_MD_BIN_MAGIC_1, AIR_MD_BIN_MAGIC_2, AIR_MD_BIN_MAGIC_3 };
+    if (!binbuf_write(&b, magic, 4u) ||
+        !binbuf_write_u32(&b, AIR_MD_BIN_FORMAT_VERSION) ||
+        !binbuf_write_u32(&b, AIR_RICHTEXT_RENDER_VERSION) ||
+        !binbuf_write_u32(&b, (uint32_t)doc->inline_math_count) ||
+        !binbuf_write_u32(&b, (uint32_t)doc->display_math_count) ||
+        !binbuf_write_u32(&b, (uint32_t)doc->heading_count) ||
+        !binbuf_write_u32(&b, (uint32_t)doc->code_block_count) ||
+        !binbuf_write_u32(&b, (uint32_t)doc->table_count) ||
+        !binbuf_write_u32(&b, (uint32_t)doc->link_count) ||
+        !binbuf_write_u8(&b, doc->used_fast_path ? 1u : 0u) ||
+        !binbuf_write_u32(&b, (uint32_t)doc->block_count)) {
+        free(b.buf);
+        return false;
+    }
+
+    for (size_t i = 0; i < doc->block_count; i++) {
+        const air_md_block_t *blk = &doc->blocks[i];
+        uint8_t flags = (blk->list_ordered ? 1u : 0u) |
+                        (blk->list_continuation ? 2u : 0u) |
+                        (blk->is_task ? 4u : 0u) |
+                        (blk->task_checked ? 8u : 0u);
+        if (!binbuf_write_u8(&b, (uint8_t)blk->type) ||
+            !binbuf_write_u32(&b, (uint32_t)blk->level) ||
+            !binbuf_write_u32(&b, (uint32_t)blk->quote_depth) ||
+            !binbuf_write_u32(&b, (uint32_t)blk->list_depth) ||
+            !binbuf_write_u32(&b, (uint32_t)blk->list_index) ||
+            !binbuf_write_u8(&b, flags) ||
+            !binbuf_write_nullable_str(&b, blk->code_lang) ||
+            !binbuf_write_sized_str(&b, blk->text, blk->text_len) ||
+            !binbuf_write_spans(&b, blk->spans, blk->span_count) ||
+            !binbuf_write_u32(&b, (uint32_t)blk->table_col_count) ||
+            !binbuf_write_u32(&b, (uint32_t)blk->table_row_count)) {
+            free(b.buf);
+            return false;
+        }
+        if (blk->table_row_count > AIR_MD_BIN_MAX_ROWS) {
+            free(b.buf);
+            return false;
+        }
+        for (size_t r = 0; r < blk->table_row_count; r++) {
+            const air_md_table_row_t *row = &blk->table_rows[r];
+            if (row->cell_count > AIR_MD_BIN_MAX_COLS ||
+                !binbuf_write_u8(&b, row->is_header ? 1u : 0u) ||
+                !binbuf_write_u32(&b, (uint32_t)row->cell_count)) {
+                free(b.buf);
+                return false;
+            }
+            for (size_t c = 0; c < row->cell_count; c++) {
+                const air_md_table_cell_t *cell = &row->cells[c];
+                if (!binbuf_write_u8(&b, (uint8_t)cell->align) ||
+                    !binbuf_write_sized_str(&b, cell->text, cell->text_len) ||
+                    !binbuf_write_spans(&b, cell->spans, cell->span_count)) {
+                    free(b.buf);
+                    return false;
+                }
+            }
+        }
+    }
+
+    *out_buf = b.buf;
+    *out_len = b.len;
+    return true;
+}
+
+typedef struct {
+    const uint8_t *buf;
+    size_t len;
+    size_t pos;
+} air_binreader_t;
+
+static bool binread_u8(air_binreader_t *r, uint8_t *out) {
+    if (!r || r->pos >= r->len) return false;
+    *out = r->buf[r->pos++];
+    return true;
+}
+
+static bool binread_u32(air_binreader_t *r, uint32_t *out) {
+    if (!r || r->len - r->pos < 4u) return false;
+    const uint8_t *p = r->buf + r->pos;
+    *out = ((uint32_t)p[0]) |
+           ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) |
+           ((uint32_t)p[3] << 24);
+    r->pos += 4u;
+    return true;
+}
+
+static bool binread_nullable_str(air_binreader_t *r, char **out_str) {
+    uint32_t slen = 0;
+    if (!binread_u32(r, &slen)) return false;
+    if (slen == AIR_MD_BIN_NULL_STR) {
+        *out_str = NULL;
+        return true;
+    }
+    if (slen > AIR_MD_BIN_MAX_STR_LEN || r->len - r->pos < slen) return false;
+    char *copy = air_strdup_range((const char *)(r->buf + r->pos), slen);
+    if (!copy) return false;
+    r->pos += slen;
+    *out_str = copy;
+    return true;
+}
+
+static bool binread_sized_str(air_binreader_t *r, char **out_str, size_t *out_len) {
+    uint32_t slen = 0;
+    if (!binread_u32(r, &slen)) return false;
+    if (slen > AIR_MD_BIN_MAX_STR_LEN || r->len - r->pos < slen) return false;
+    char *copy = air_strdup_range((const char *)(r->buf + r->pos), slen);
+    if (!copy) return false;
+    r->pos += slen;
+    *out_str = copy;
+    *out_len = slen;
+    return true;
+}
+
+static bool binread_spans(air_binreader_t *r, air_md_span_t **out_spans, size_t *out_count, size_t *out_cap) {
+    uint32_t cnt = 0;
+    if (!binread_u32(r, &cnt) || cnt > AIR_MD_BIN_MAX_SPANS) return false;
+    if (cnt == 0) {
+        *out_spans = NULL;
+        *out_count = 0;
+        *out_cap = 0;
+        return true;
+    }
+    air_md_span_t *arr = (air_md_span_t *)calloc(cnt, sizeof(air_md_span_t));
+    if (!arr) return false;
+    for (uint32_t i = 0; i < cnt; i++) {
+        uint32_t off = 0, slen = 0, style = 0;
+        if (!binread_u32(r, &off) ||
+            !binread_u32(r, &slen) ||
+            !binread_u32(r, &style) ||
+            !binread_nullable_str(r, &arr[i].url) ||
+            !binread_nullable_str(r, &arr[i].latex)) {
+            free_span_array(arr, cnt);
+            return false;
+        }
+        arr[i].offset = off;
+        arr[i].length = slen;
+        arr[i].style = style;
+    }
+    *out_spans = arr;
+    *out_count = cnt;
+    *out_cap = cnt;
+    return true;
+}
+
+bool air_md_doc_deserialize(const uint8_t *buf, size_t len, air_md_doc_t *out_doc) {
+    if (!buf || !out_doc || len < 41u) return false;
+    memset(out_doc, 0, sizeof(*out_doc));
+
+    if (buf[0] != AIR_MD_BIN_MAGIC_0 || buf[1] != AIR_MD_BIN_MAGIC_1 ||
+        buf[2] != AIR_MD_BIN_MAGIC_2 || buf[3] != AIR_MD_BIN_MAGIC_3) {
+        return false;
+    }
+
+    air_binreader_t r = { buf, len, 4u };
+    uint32_t fmt_ver = 0, ren_ver = 0;
+    uint32_t inline_m = 0, disp_m = 0, headings = 0, codes = 0, tables = 0, links = 0;
+    uint8_t fast_path = 0;
+    uint32_t blk_cnt = 0;
+
+    if (!binread_u32(&r, &fmt_ver) || fmt_ver != AIR_MD_BIN_FORMAT_VERSION ||
+        !binread_u32(&r, &ren_ver) || ren_ver != AIR_RICHTEXT_RENDER_VERSION ||
+        !binread_u32(&r, &inline_m) ||
+        !binread_u32(&r, &disp_m) ||
+        !binread_u32(&r, &headings) ||
+        !binread_u32(&r, &codes) ||
+        !binread_u32(&r, &tables) ||
+        !binread_u32(&r, &links) ||
+        !binread_u8(&r, &fast_path) ||
+        !binread_u32(&r, &blk_cnt) || blk_cnt > AIR_MD_BIN_MAX_BLOCKS) {
+        return false;
+    }
+
+    out_doc->inline_math_count = inline_m;
+    out_doc->display_math_count = disp_m;
+    out_doc->heading_count = headings;
+    out_doc->code_block_count = codes;
+    out_doc->table_count = tables;
+    out_doc->link_count = links;
+    out_doc->used_fast_path = (fast_path != 0);
+
+    if (blk_cnt > 0) {
+        out_doc->blocks = (air_md_block_t *)calloc(blk_cnt, sizeof(air_md_block_t));
+        if (!out_doc->blocks) return false;
+        out_doc->block_cap = blk_cnt;
+    }
+
+    for (uint32_t i = 0; i < blk_cnt; i++) {
+        air_md_block_t *blk = &out_doc->blocks[i];
+        out_doc->block_count = i + 1u;
+
+        uint8_t btype = 0, flags = 0;
+        uint32_t lvl = 0, qd = 0, ld = 0, lidx = 0, tcols = 0, trows = 0;
+        if (!binread_u8(&r, &btype) || btype > (uint8_t)AIR_MD_BLOCK_TABLE ||
+            !binread_u32(&r, &lvl) ||
+            !binread_u32(&r, &qd) ||
+            !binread_u32(&r, &ld) ||
+            !binread_u32(&r, &lidx) ||
+            !binread_u8(&r, &flags) ||
+            !binread_nullable_str(&r, &blk->code_lang) ||
+            !binread_sized_str(&r, &blk->text, &blk->text_len) ||
+            !binread_spans(&r, &blk->spans, &blk->span_count, &blk->span_cap) ||
+            !binread_u32(&r, &tcols) ||
+            !binread_u32(&r, &trows) || trows > AIR_MD_BIN_MAX_ROWS) {
+            air_md_doc_free(out_doc);
+            return false;
+        }
+        blk->type = (air_md_block_type_t)btype;
+        blk->level = (int)lvl;
+        blk->quote_depth = (int)qd;
+        blk->list_depth = (int)ld;
+        blk->list_index = lidx;
+        blk->list_ordered = (flags & 1u) != 0;
+        blk->list_continuation = (flags & 2u) != 0;
+        blk->is_task = (flags & 4u) != 0;
+        blk->task_checked = (flags & 8u) != 0;
+        blk->table_col_count = tcols;
+
+        if (trows > 0) {
+            blk->table_rows = (air_md_table_row_t *)calloc(trows, sizeof(air_md_table_row_t));
+            if (!blk->table_rows) {
+                air_md_doc_free(out_doc);
+                return false;
+            }
+            blk->table_row_cap = trows;
+            for (uint32_t row_i = 0; row_i < trows; row_i++) {
+                air_md_table_row_t *row = &blk->table_rows[row_i];
+                blk->table_row_count = row_i + 1u;
+                uint8_t is_hdr = 0;
+                uint32_t ccnt = 0;
+                if (!binread_u8(&r, &is_hdr) ||
+                    !binread_u32(&r, &ccnt) || ccnt > AIR_MD_BIN_MAX_COLS) {
+                    air_md_doc_free(out_doc);
+                    return false;
+                }
+                row->is_header = (is_hdr != 0);
+                if (ccnt > 0) {
+                    row->cells = (air_md_table_cell_t *)calloc(ccnt, sizeof(air_md_table_cell_t));
+                    if (!row->cells) {
+                        air_md_doc_free(out_doc);
+                        return false;
+                    }
+                    row->cell_cap = ccnt;
+                    for (uint32_t c = 0; c < ccnt; c++) {
+                        air_md_table_cell_t *cell = &row->cells[c];
+                        row->cell_count = c + 1u;
+                        uint8_t align = 0;
+                        if (!binread_u8(&r, &align) || align > (uint8_t)AIR_MD_ALIGN_RIGHT ||
+                            !binread_sized_str(&r, &cell->text, &cell->text_len) ||
+                            !binread_spans(&r, &cell->spans, &cell->span_count, &cell->span_cap)) {
+                            air_md_doc_free(out_doc);
+                            return false;
+                        }
+                        cell->align = (air_md_align_t)align;
+                    }
+                }
+            }
+        }
+    }
+
+    if (r.pos != r.len) {
+        air_md_doc_free(out_doc);
+        return false;
+    }
+    return true;
+}

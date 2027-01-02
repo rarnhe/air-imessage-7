@@ -359,18 +359,36 @@ function assertProtocolAlignment(): void {
   assert.ok(!textKitHooks.includes('messageForBalloonView:'), 'AirTextKitHooks.m must never call unsafe messageForBalloonView:');
   assert.ok(textKitHooks.includes('clipsToBounds = NO'), 'AirTextKitHooks.m must disable clipsToBounds on rendered richtext balloon text views');
   assert.ok(textKitHooks.includes('contentOffset = CGPointZero'), 'AirTextKitHooks.m must reset non-scrolling contentOffset');
+  assert.ok(textKitHooks.includes('gLastKnownScreenBucketWidth') && textKitHooks.includes('air_richtext_quantize_width'));
+  assert.ok(textKitHooks.includes('gInSizeThatFits'), 'AirTextKitHooks.m must guard sizeThatFits against reentrancy');
   assert.ok(richRenderer.includes('AirRichTextIsProtectedConfigAccount'));
+  assert.ok(richRenderer.includes('static BOOL gAirRichTextDiagEnabled = NO;'), 'AirRichTextRenderer.m must default diag logging to NO');
+  assert.ok(richRenderer.includes('air_richtext_html_to_markdown_alloc'), 'AirRichTextRenderer.m must use pure-native HTML-to-Markdown');
   const mathDrawing = readText('src/richtext/AirMathDrawing.m');
   assert.ok(mathDrawing.includes('air_math_drawing_should_allow_layout_manager'));
   assert.ok(mathDrawing.includes('air_math_drawing_should_render_glyph'));
   assert.ok(mathDrawing.includes('air_math_compute_clamped_baseline_y'));
+  assert.ok(mathDrawing.includes('AirDrawCodeBlockCardsInGlyphRange'));
+  assert.ok(mathDrawing.includes('CGContextAddArcToPoint') && mathDrawing.includes('CTLineDraw'));
   assert.ok(mathDrawing.includes('lineFragmentUsedRectForGlyphAtIndex:'));
   assert.ok(mathDrawing.includes('[NSThread isMainThread]'));
   assert.ok(mathDrawing.includes('rangeOfString:@"\\uFFFC"'));
   assert.ok(mathDrawing.includes('AirMathDrawingClearLayoutManagerState'));
+  const mdParser = readText('src/richtext/AirMarkdownParser.m');
+  assert.ok(mdParser.includes('kAirRichTextCodeBlockAttributeName'));
+  assert.ok(mdParser.includes('ceil(hFont.lineHeight + 1.0)'));
+  assert.ok(mdParser.includes('bodyMinLineHeight = ceil(baseFont.lineHeight + 2.0)'));
+  assert.ok(mdParser.includes('bodyLineSpacing = 3.0'));
+  assert.ok(!mdParser.includes('[[NSAttributedString alloc] initWithString:@"\\n"]'), 'AirMarkdownParser.m must not append unattributed newline');
+  const richCache = readText('src/richtext/AirRichTextCache.m');
+  assert.ok(richCache.includes('_hotRenderedDict') && richCache.includes('_hotMathDict'));
+  assert.ok(richCache.includes('AIR_DISK_AST_MAX_FILES') && richCache.includes('AIR_DISK_AST_MAX_BYTES'));
+  assert.ok(richCache.includes('air_richtext_is_protected_account') && richCache.includes('air_should_bypass_richtext_for_conversation'));
+  assert.ok(richCache.includes('air_richtext_quantize_width'));
   const mtListDisplay = readText('vendor/iosMath/render/MTMathListDisplay.m');
   assert.match(mtListDisplay, /-\s*\(\s*void\s*\)\s*dealloc[\s\S]*?if\s*\(\s*_line\s*\)\s*\{\s*CFRelease\(_line\);\s*_line\s*=\s*NULL;/);
   assert.ok(typing.includes('ReleaseMessage(NO)') && typing.includes('controller.view.window'));
+  assert.ok(typing.includes('CATransaction') && typing.includes('setDisableActions:YES') && typing.includes('indicator.opacity = 0.0f'));
   assert.match(mathAttach, /-\s*\(\s*UIImage\s*\*\s*\)\s*imageForBounds:[\s\S]*?return\s+nil\s*;/);
 
   const requiredRichTextFiles = [
@@ -423,7 +441,7 @@ function assertProtocolAlignment(): void {
   assert.ok(!msgM.includes(', id *err'), 'MessageHook.m must not use bare id * under ARC for NSError** out params');
 
   const stripComments = (src: string) => src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '');
-  const forbiddenMathRender = /\b(Carbon\.framework|UIGraphicsBeginImageContext|UIGraphicsBeginImageContextWithOptions|UIGraphicsGetImageFromCurrentImageContext|CGBitmapContextCreate|UIWebView|WKWebView|MTMathUILabel)\b|<Carbon\//;
+  const forbiddenMathRender = /\b(Carbon\.framework|UIGraphicsBeginImageContext|UIGraphicsBeginImageContextWithOptions|UIGraphicsGetImageFromCurrentImageContext|CGBitmapContextCreate|UIWebView|WKWebView|MTMathUILabel|NSHTMLTextDocumentType)\b|<Carbon\//;
   const oldParserPat = new RegExp('richtext' + '_core\\.[ch]');
 
   for (const srcFile of walkFiles(SRC_DIR, new Set())) {

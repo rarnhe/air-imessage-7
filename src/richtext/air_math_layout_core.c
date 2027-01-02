@@ -707,12 +707,31 @@ double air_richtext_adjust_top_alignment_inset(double orig_top_inset,
     if (!air_is_finite_double(orig_top_inset)) {
         return 0.0;
     }
-    if (orig_top_inset > 0.0 &&
-        air_richtext_should_clamp_top_alignment_inset(is_rendered_richtext,
-                                                      first_line_max_font_size,
-                                                      base_font_size,
-                                                      first_line_has_math_attachment)) {
+    if (!is_rendered_richtext || orig_top_inset <= 0.0) {
+        return orig_top_inset;
+    }
+    if (first_line_has_math_attachment) {
         return 0.0;
     }
+    if (air_richtext_should_clamp_top_alignment_inset(is_rendered_richtext,
+                                                      first_line_max_font_size,
+                                                      base_font_size,
+                                                      false)) {
+        return (orig_top_inset > 4.0) ? 4.0 : orig_top_inset;
+    }
     return orig_top_inset;
+}
+
+double air_richtext_quantize_width(double width) {
+    if (!air_is_finite_double(width) || width <= 0.0) {
+        return 0.0;
+    }
+    if (width < 120.0) {
+        return 120.0;
+    }
+    double bucket = floor(width / 32.0) * 32.0;
+    if (bucket < 120.0) {
+        bucket = 120.0;
+    }
+    return bucket;
 }

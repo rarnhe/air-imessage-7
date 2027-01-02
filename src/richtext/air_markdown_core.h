@@ -107,9 +107,16 @@ bool air_richtext_is_json_document(const char *text, size_t len);
 int air_richtext_sanitize_html(const char *html, char *out, size_t out_cap);
 char *air_richtext_sanitize_html_alloc(const char *html);
 
+/* Pure-native safe HTML to Markdown conversion (zero WebKit / NSHTMLTextDocumentType) */
+char *air_richtext_html_to_markdown_alloc(const char *html);
+
 /* Context-aware Markdown + LaTeX parser powered by md4c; caller frees via air_md_doc_free() */
 bool air_md_parse(const char *markdown, air_md_doc_t *out_doc);
 void air_md_doc_free(air_md_doc_t *doc);
+
+/* Versioned pure-AST binary serialization for L2 disk cache (zero images/bitmaps) */
+bool air_md_doc_serialize(const air_md_doc_t *doc, uint8_t **out_buf, size_t *out_len);
+bool air_md_doc_deserialize(const uint8_t *buf, size_t len, air_md_doc_t *out_doc);
 
 #ifdef __cplusplus
 }

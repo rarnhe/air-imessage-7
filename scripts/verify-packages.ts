@@ -694,7 +694,7 @@ function verifyStaticNoCarbonNoBitmap(): void {
   ];
   assert.ok(iosMathCodeFiles.length > 0, 'Missing vendor/iosMath/{lib,render} files');
 
-  const forbiddenGlobal = /\b(Carbon\.framework|UIGraphicsBeginImageContext|UIGraphicsBeginImageContextWithOptions|UIGraphicsGetImageFromCurrentImageContext|CGBitmapContextCreate|UIWebView|WKWebView|MTMathUILabel)\b|<Carbon\//;
+  const forbiddenGlobal = /\b(Carbon\.framework|UIGraphicsBeginImageContext|UIGraphicsBeginImageContextWithOptions|UIGraphicsGetImageFromCurrentImageContext|CGBitmapContextCreate|UIWebView|WKWebView|MTMathUILabel|NSHTMLTextDocumentType)\b|<Carbon\//;
 
   for (const file of [...richtextFiles, msgHookPath, ...iosMathCodeFiles]) {
     const raw = fs.readFileSync(file, 'utf8');

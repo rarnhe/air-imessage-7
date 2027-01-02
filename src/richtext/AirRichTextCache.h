@@ -39,10 +39,12 @@ typedef struct {
 - (AirMathLayoutResult *)mathLayoutResultForKey:(NSString *)key;
 - (void)setMathLayoutResult:(AirMathLayoutResult *)result forKey:(NSString *)key;
 
-/* Tier 3: Optional Markdown intermediate parse cache */
+/* Tier 3: Optional Markdown intermediate parse cache (L1 RAM + L2 versioned disk AST) */
 - (NSString *)markdownCacheKeyForText:(NSString *)rawText;
 - (id)markdownIntermediateForKey:(NSString *)key;
 - (void)setMarkdownIntermediate:(id)obj forKey:(NSString *)key cost:(NSUInteger)cost;
+- (NSData *)diskMarkdownDataForKey:(NSString *)key;
+- (void)setDiskMarkdownData:(NSData *)data forKey:(NSString *)key;
 
 - (void)purgeAll;
 - (AirRichTextCacheStats)snapshotStats;
