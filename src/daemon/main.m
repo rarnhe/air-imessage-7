@@ -168,6 +168,14 @@ static NSString *ResolveSafeAttachmentPath(id rawPath, unsigned long long *outOr
     if (![rawPath isKindOfClass:NSString.class]) return nil;
     NSString *pathStr = (NSString *)rawPath;
     if (!pathStr.length || [pathStr rangeOfString:@"\0"].location != NSNotFound) return nil;
+    if ([pathStr hasPrefix:@"file://"]) {
+        NSURL *u = [NSURL URLWithString:pathStr];
+        if (!u || !u.isFileURL || !u.path.length) return nil;
+        pathStr = u.path;
+    }
+    if ([pathStr hasPrefix:@"~/"]) {
+        pathStr = [@"/var/mobile/" stringByAppendingString:[pathStr substringFromIndex:2]];
+    }
 
     NSString *stdPath = [pathStr stringByStandardizingPath];
     if (!stdPath.length) return nil;
@@ -465,8 +473,13 @@ static NSString *HandleCommand(NSData *data, JSContext *js, int clientFd) {
         if (isInitAction) {
             return current;
         }
+        NSString *cleanText = [text stringByReplacingOccurrencesOfString:@"\uFFFC" withString:@""];
+        NSString *trimmedClean = [cleanText stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (!hasImages && !trimmedClean.length) {
+            return @"未收到有效文字或图片内容。";
+        }
         pthread_mutex_lock(&gJsMutex);
-        NSDictionary *result = [[js[@"configCommand"] callWithArguments:@[account, text, current, @(hasImages)]] toDictionary];
+        NSDictionary *result = [[js[@"configCommand"] callWithArguments:@[account, cleanText, current, @(hasImages)]] toDictionary];
         pthread_mutex_unlock(&gJsMutex);
 
         if (result[@"write"]) {
@@ -479,7 +492,7 @@ static NSString *HandleCommand(NSData *data, JSContext *js, int clientFd) {
         }
         if ([result[@"callDeepSeek"] boolValue]) {
             NSDictionary *cfg = [result[@"config"] isKindOfClass:NSDictionary.class] ? result[@"config"] : nil;
-            NSString *prompt = [result[@"prompt"] isKindOfClass:NSString.class] ? result[@"prompt"] : text;
+            NSString *prompt = [result[@"prompt"] isKindOfClass:NSString.class] ? result[@"prompt"] : cleanText;
             NSArray *imageDataURLs = nil;
             if (hasImages) {
                 imageDataURLs = CompressImagesFromPaths(imagePaths);

@@ -227,7 +227,7 @@ static void AirDrawCodeBlockCardsInGlyphRange(NSLayoutManager *lm,
 
             BOOL hasRect = NO;
             CGFloat minX = 0.0, maxX = 0.0;
-            double firstLineTop = 0.0, lastLineTop = 0.0;
+            double firstLineTop = 0.0, lastLineTop = 0.0, lastLineBottom = 0.0;
             NSUInteger firstGlyphIdx = NSNotFound;
             NSUInteger lastGlyphIdx = NSNotFound;
             NSUInteger g = blockGlyphRange.location;
@@ -240,16 +240,22 @@ static void AirDrawCodeBlockCardsInGlyphRange(NSLayoutManager *lm,
                 }
                 NSRange lineGlyphs = NSMakeRange(NSNotFound, 0);
                 CGRect lineRect = [lm lineFragmentRectForGlyphAtIndex:g effectiveRange:&lineGlyphs];
+                CGRect usedRect = [lm lineFragmentUsedRectForGlyphAtIndex:g effectiveRange:NULL];
                 if (isfinite(lineRect.origin.x) && isfinite(lineRect.origin.y) &&
                     isfinite(lineRect.size.width) && lineRect.size.width > 1.0) {
                     CGFloat lx0 = origin.x + lineRect.origin.x;
                     CGFloat lx1 = lx0 + lineRect.size.width;
                     double lineTop = (double)origin.y + (double)lineRect.origin.y;
+                    double usedH = (isfinite(usedRect.size.height) && usedRect.size.height > 0.0)
+                        ? (double)usedRect.size.height
+                        : (double)lineRect.size.height;
+                    double lineBottom = lineTop + usedH;
                     if (!hasRect) {
                         minX = lx0;
                         maxX = lx1;
                         firstLineTop = lineTop;
                         lastLineTop = lineTop;
+                        lastLineBottom = lineBottom;
                         firstGlyphIdx = g;
                         lastGlyphIdx = g;
                         hasRect = YES;
@@ -263,6 +269,9 @@ static void AirDrawCodeBlockCardsInGlyphRange(NSLayoutManager *lm,
                         if (lineTop >= lastLineTop) {
                             lastLineTop = lineTop;
                             lastGlyphIdx = g;
+                        }
+                        if (lineBottom > lastLineBottom) {
+                            lastLineBottom = lineBottom;
                         }
                     }
                 }
@@ -295,10 +304,16 @@ static void AirDrawCodeBlockCardsInGlyphRange(NSLayoutManager *lm,
                                                   (double)lastGlyphLoc.y,
                                                   fontAsc,
                                                   fontDesc,
-                                                  6.0,
-                                                  7.0,
+                                                  5.0,
+                                                  5.0,
                                                   &cardTopD,
                                                   &cardBottomD);
+            if (isfinite(lastLineBottom) && lastLineBottom + 5.0 > cardBottomD) {
+                cardBottomD = lastLineBottom + 5.0;
+            }
+            if (firstLineTop - 5.0 < cardTopD) {
+                cardTopD = firstLineTop - 5.0;
+            }
 
             NSDictionary *meta = (NSDictionary *)fullVal;
             id rawLang = meta[@"lang"];

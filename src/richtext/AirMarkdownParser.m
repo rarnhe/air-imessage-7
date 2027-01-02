@@ -812,14 +812,31 @@ static void AirAppendInlineTextSegment(NSMutableAttributedString *outAttr,
                     }
                 }
 
+                UIFont *spacerFont = [UIFont systemFontOfSize:10.0];
+                NSMutableParagraphStyle *spacerStyle = [[NSMutableParagraphStyle alloc] init];
+                spacerStyle.minimumLineHeight = 10.0;
+                spacerStyle.maximumLineHeight = 10.0;
+                spacerStyle.lineSpacing = 0.0;
+                spacerStyle.paragraphSpacingBefore = 0.0;
+                spacerStyle.paragraphSpacing = 0.0;
+                NSDictionary *spacerAttrs = @{
+                    NSFontAttributeName: spacerFont,
+                    NSParagraphStyleAttributeName: spacerStyle
+                };
+
+                /* Explicit 10pt blank spacer line above code card (never relies on paragraphSpacingBefore) */
+                if (i > 0) {
+                    [result appendAttributedString:[[NSAttributedString alloc] initWithString:@"\n" attributes:spacerAttrs]];
+                }
+
                 NSMutableParagraphStyle *cStyle = [[NSMutableParagraphStyle alloc] init];
                 cStyle.firstLineHeadIndent = 10.0;
                 cStyle.headIndent = 10.0;
                 cStyle.tailIndent = -10.0;
-                cStyle.lineSpacing = 3.0;
-                cStyle.minimumLineHeight = ceil(codeBlockFont.lineHeight + 2.0);
-                cStyle.paragraphSpacingBefore = 12.0;
-                cStyle.paragraphSpacing = 12.0;
+                cStyle.lineSpacing = 2.0;
+                cStyle.minimumLineHeight = 0.0;
+                cStyle.paragraphSpacingBefore = 0.0;
+                cStyle.paragraphSpacing = 0.0;
 
                 NSDictionary *cardMeta = @{
                     @"lang": upperLang,
@@ -832,8 +849,17 @@ static void AirAppendInlineTextSegment(NSMutableAttributedString *outAttr,
                     kAirRichTextCodeBlockAttributeName: cardMeta
                 };
                 [result appendAttributedString:[[NSAttributedString alloc] initWithString:codeStr attributes:cAttrs]];
-                blockSepFont = codeBlockFont;
-                blockSepStyle = cStyle;
+
+                /* Terminate code block line without card attribute, then append guaranteed 10pt spacer line */
+                [result appendAttributedString:[[NSAttributedString alloc] initWithString:@"\n"
+                                                                               attributes:@{
+                                                                                   NSFontAttributeName: codeBlockFont,
+                                                                                   NSParagraphStyleAttributeName: cStyle
+                                                                               }]];
+                NSString *trailingSpacer = (i + 1 < doc->block_count) ? @"\u200B\n" : @"\u200B";
+                [result appendAttributedString:[[NSAttributedString alloc] initWithString:trailingSpacer attributes:spacerAttrs]];
+                blockSepFont = nil;
+                blockSepStyle = nil;
                 break;
             }
 
@@ -1006,7 +1032,7 @@ static void AirAppendInlineTextSegment(NSMutableAttributedString *outAttr,
             }
         }
 
-        if (i + 1 < doc->block_count) {
+        if (i + 1 < doc->block_count && (blockSepFont || blockSepStyle)) {
             NSMutableDictionary *sepAttrs = [NSMutableDictionary dictionaryWithCapacity:2];
             if (blockSepFont) sepAttrs[NSFontAttributeName] = blockSepFont;
             if (blockSepStyle) sepAttrs[NSParagraphStyleAttributeName] = blockSepStyle;

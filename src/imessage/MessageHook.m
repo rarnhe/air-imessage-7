@@ -110,6 +110,7 @@ BOOL IsBridgeEnabledNow(void) {
 - (void)endTransfer:(NSString *)guid;
 - (NSString *)localPath;
 - (NSURL *)localURL;
+- (NSString *)filename;
 - (NSString *)mimeType;
 - (void)setTransferState:(NSInteger)state;
 @end
@@ -1401,6 +1402,82 @@ static NSArray *ExtractMessageTransferGUIDs(id message) {
     return [guids copy];
 }
 
+static NSString *ExpandMobilePath(NSString *rawPath) {
+    if (![rawPath isKindOfClass:[NSString class]]) return nil;
+    NSString *trimmed = [rawPath stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (trimmed.length == 0) return nil;
+
+    if ([trimmed hasPrefix:@"file://"]) {
+        NSURL *url = [NSURL URLWithString:trimmed];
+        NSString *uPath = url.path;
+        if (uPath.length > 0) {
+            trimmed = uPath;
+        } else {
+            NSString *stripped = [trimmed substringFromIndex:7];
+            trimmed = [stripped stringByReplacingPercentEscapesUsingEncoding:NSUTF8StringEncoding] ?: stripped;
+        }
+    }
+
+    if ([trimmed isEqualToString:@"~"]) {
+        return @"/var/mobile";
+    }
+    if ([trimmed hasPrefix:@"~/"]) {
+        NSString *mobilePath = [@"/var/mobile/" stringByAppendingString:[trimmed substringFromIndex:2]];
+        if ([[NSFileManager defaultManager] fileExistsAtPath:mobilePath]) {
+            return [mobilePath stringByStandardizingPath];
+        }
+        NSString *tildeExpanded = [trimmed stringByExpandingTildeInPath];
+        if (tildeExpanded.length > 0 && [[NSFileManager defaultManager] fileExistsAtPath:tildeExpanded]) {
+            return [tildeExpanded stringByStandardizingPath];
+        }
+        return [mobilePath stringByStandardizingPath];
+    }
+    return [trimmed stringByStandardizingPath];
+}
+
+static BOOL FileHasImageMagicBytes(NSString *path) {
+    if (!path.length) return NO;
+    FILE *fp = fopen(path.fileSystemRepresentation, "rb");
+    if (!fp) return NO;
+    unsigned char hdr[12] = {0};
+    size_t n = fread(hdr, 1, sizeof(hdr), fp);
+    fclose(fp);
+    if (n < 4) return NO;
+    /* JPEG: FF D8 FF */
+    if (hdr[0] == 0xFF && hdr[1] == 0xD8 && hdr[2] == 0xFF) return YES;
+    /* PNG: 89 50 4E 47 */
+    if (hdr[0] == 0x89 && hdr[1] == 0x50 && hdr[2] == 0x4E && hdr[3] == 0x47) return YES;
+    /* GIF: GIF8 */
+    if (hdr[0] == 'G' && hdr[1] == 'I' && hdr[2] == 'F' && hdr[3] == '8') return YES;
+    /* BMP: BM */
+    if (hdr[0] == 'B' && hdr[1] == 'M') return YES;
+    /* TIFF: II*\0 or MM\0* */
+    if ((hdr[0] == 'I' && hdr[1] == 'I' && hdr[2] == 0x2A && hdr[3] == 0x00) ||
+        (hdr[0] == 'M' && hdr[1] == 'M' && hdr[2] == 0x00 && hdr[3] == 0x2A)) return YES;
+    /* WebP: RIFF....WEBP */
+    if (n >= 12 &&
+        hdr[0] == 'R' && hdr[1] == 'I' && hdr[2] == 'F' && hdr[3] == 'F' &&
+        hdr[8] == 'W' && hdr[9] == 'E' && hdr[10] == 'B' && hdr[11] == 'P') return YES;
+    return NO;
+}
+
+static NSString *SafeTransferKVCString(id transfer, NSString *key) {
+    if (!transfer || !key.length) return nil;
+    @try {
+        id v = [transfer valueForKey:key];
+        if ([v isKindOfClass:[NSString class]] && [(NSString *)v length] > 0) {
+            return (NSString *)v;
+        }
+        if ([v isKindOfClass:[NSURL class]]) {
+            NSString *p = [(NSURL *)v path];
+            if (p.length > 0) return p;
+        }
+    } @catch (NSException *ex) {
+        (void)ex;
+    }
+    return nil;
+}
+
 static BOOL IsLikelyImageTransferPath(NSString *path, id transfer) {
     if (![path isKindOfClass:[NSString class]] || path.length == 0) return NO;
     BOOL isDir = NO;
@@ -1437,7 +1514,10 @@ static BOOL IsLikelyImageTransferPath(NSString *path, id transfer) {
     dispatch_once(&onceToken, ^{
         sImageExts = [NSSet setWithObjects:@"jpg", @"jpeg", @"png", @"gif", @"bmp", @"tif", @"tiff", @"webp", @"heic", @"heif", nil];
     });
-    return (ext.length > 0 && [sImageExts containsObject:ext]);
+    if (ext.length > 0 && [sImageExts containsObject:ext]) {
+        return YES;
+    }
+    return FileHasImageMagicBytes(path);
 }
 
 static NSArray *ExtractMessageImagePaths(id message, NSArray **outTransferGUIDs) {
@@ -1450,39 +1530,97 @@ static NSArray *ExtractMessageImagePaths(id message, NSArray **outTransferGUIDs)
     }
     NSMutableArray *paths = [NSMutableArray array];
     NSMutableSet *seenPaths = [NSMutableSet set];
+    BOOL firstDiagLogged = NO;
+    BOOL firstHasLocalPath = NO;
+    BOOL firstHasLocalURL = NO;
+    BOOL firstHasFilename = NO;
+    BOOL firstExists = NO;
+
     @try {
         Class centerCls = objc_getClass("IMDFileTransferCenter");
         id center = (centerCls && [centerCls respondsToSelector:@selector(sharedInstance)])
             ? [centerCls performSelector:@selector(sharedInstance)]
             : nil;
         if (!center || ![center respondsToSelector:@selector(transferForGUID:)]) {
+            MsgHookLog([NSString stringWithFormat:@"[imagent] Transfer extract: guids=%lu paths=0 (no center)",
+                        (unsigned long)guids.count]);
             return @[];
         }
         for (NSString *guid in guids) {
             if (paths.count >= 4) break;
             id transfer = [center transferForGUID:guid];
             if (!transfer) continue;
-            NSString *path = nil;
+
+            NSMutableArray *candidates = [NSMutableArray arrayWithCapacity:5];
             if ([transfer respondsToSelector:@selector(localPath)]) {
                 id lp = [transfer localPath];
                 if ([lp isKindOfClass:[NSString class]] && [(NSString *)lp length] > 0) {
-                    path = (NSString *)lp;
+                    if (!firstDiagLogged) firstHasLocalPath = YES;
+                    [candidates addObject:lp];
                 }
             }
-            if (path.length == 0 && [transfer respondsToSelector:@selector(localURL)]) {
+            if ([transfer respondsToSelector:@selector(localURL)]) {
                 id url = [transfer localURL];
                 if ([url isKindOfClass:[NSURL class]]) {
                     NSString *up = [(NSURL *)url path];
-                    if (up.length > 0) path = up;
+                    if (up.length > 0) {
+                        if (!firstDiagLogged) firstHasLocalURL = YES;
+                        [candidates addObject:up];
+                    }
                 }
             }
-            if (path.length > 0 && ![seenPaths containsObject:path] && IsLikelyImageTransferPath(path, transfer)) {
-                [seenPaths addObject:path];
-                [paths addObject:path];
+            if ([transfer respondsToSelector:@selector(filename)]) {
+                id fn = [transfer filename];
+                if ([fn isKindOfClass:[NSString class]] && [(NSString *)fn length] > 0) {
+                    if (!firstDiagLogged) firstHasFilename = YES;
+                    [candidates addObject:fn];
+                }
+            }
+            NSString *kvcLocal = SafeTransferKVCString(transfer, @"localPath");
+            if (kvcLocal.length > 0) {
+                if (!firstDiagLogged) firstHasLocalPath = YES;
+                [candidates addObject:kvcLocal];
+            }
+            NSString *kvcFn = SafeTransferKVCString(transfer, @"filename");
+            if (kvcFn.length > 0) {
+                if (!firstDiagLogged) firstHasFilename = YES;
+                [candidates addObject:kvcFn];
+            }
+
+            NSString *resolved = nil;
+            for (NSString *rawCand in candidates) {
+                NSString *expanded = ExpandMobilePath(rawCand);
+                if (!expanded.length) continue;
+                BOOL isDir = NO;
+                BOOL exists = [[NSFileManager defaultManager] fileExistsAtPath:expanded isDirectory:&isDir] && !isDir;
+                if (!firstDiagLogged && exists) firstExists = YES;
+                if (exists && IsLikelyImageTransferPath(expanded, transfer)) {
+                    resolved = expanded;
+                    break;
+                }
+            }
+            firstDiagLogged = YES;
+
+            if (resolved.length > 0 && ![seenPaths containsObject:resolved]) {
+                [seenPaths addObject:resolved];
+                [paths addObject:resolved];
             }
         }
     } @catch (NSException *ex) {
         MsgHookLog([NSString stringWithFormat:@"[imagent] ExtractMessageImagePaths exc=%@", ex.name ?: @""]);
+    }
+
+    if (paths.count == 0) {
+        MsgHookLog([NSString stringWithFormat:@"[imagent] Transfer extract: guids=%lu paths=0 hasLocalPath=%d hasLocalURL=%d hasFilename=%d exists=%d",
+                    (unsigned long)guids.count,
+                    firstHasLocalPath ? 1 : 0,
+                    firstHasLocalURL ? 1 : 0,
+                    firstHasFilename ? 1 : 0,
+                    firstExists ? 1 : 0]);
+    } else {
+        MsgHookLog([NSString stringWithFormat:@"[imagent] Transfer extract: guids=%lu paths=%lu",
+                    (unsigned long)guids.count,
+                    (unsigned long)paths.count]);
     }
     return [paths copy];
 }
@@ -1536,7 +1674,7 @@ static void QueueConfig(id session,
     NSArray *safeImagePaths = ([imagePaths isKindOfClass:[NSArray class]] && imagePaths.count > 0)
         ? [imagePaths copy]
         : nil;
-    NSString *safeText = [text isKindOfClass:[NSString class]] ? text : @"";
+    NSString *safeText = isDeepSeek ? CleanOutgoingTextForIPC(text) : ([text isKindOfClass:[NSString class]] ? text : @"");
 
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     __block int token = NOTIFY_TOKEN_INVALID;
@@ -1610,7 +1748,8 @@ static BOOL TryInterceptOutgoing(id session, id message, id chat, unsigned char 
     NSString *msgGuid = ExtractMessageGuid(message);
     NSArray *transferGUIDs = nil;
     NSArray *imagePaths = ExtractMessageImagePaths(message, &transferGUIDs);
-    BOOL hasAttachments = (imagePaths.count > 0 || transferGUIDs.count > 0);
+    BOOL rawHasObjPlaceholder = ([msgText rangeOfString:@"\uFFFC"].location != NSNotFound);
+    BOOL hasAttachments = (imagePaths.count > 0 || transferGUIDs.count > 0 || rawHasObjPlaceholder);
     BOOL hasRealAcct = HasRealLoggedInIMessageAccount();
 
     if (!imb_should_intercept_outgoing_with_attachments(IsBridgeEnabledNow(),
@@ -1671,8 +1810,21 @@ static BOOL TryInterceptOutgoing(id session, id message, id chat, unsigned char 
 
     const char *account = imb_config_account(chatIdent.UTF8String, style);
     if (account && strlen(chatIdent.UTF8String) == [chatIdent lengthOfBytesUsingEncoding:NSUTF8StringEncoding]) {
-        NSString *ipcText = hasAttachments ? CleanOutgoingTextForIPC(msgText) : msgText;
-        QueueConfig(session, [NSString stringWithUTF8String:account], ipcText, imagePaths, msgGuid, style);
+        NSString *acctStr = [NSString stringWithUTF8String:account];
+        BOOL isDeepSeek = imb_is_deepseek_account(account, '-') ? YES : NO;
+        if (isDeepSeek && hasAttachments && imagePaths.count == 0) {
+            /* Never forward bare U+FFFC attachment placeholder to DeepSeek API */
+            dispatch_async(GetDeepSeekCommandQueue(), ^{
+                if (!IsBridgeEnabledNow()) return;
+                InjectReply(session,
+                            acctStr,
+                            @"未能读取到图片附件文件，请检查 airimessage7d.log 中的 Transfer extract 日志。",
+                            style);
+            });
+            return YES;
+        }
+        NSString *ipcText = (isDeepSeek || hasAttachments) ? CleanOutgoingTextForIPC(msgText) : msgText;
+        QueueConfig(session, acctStr, ipcText, imagePaths, msgGuid, style);
     }
     return YES;
 }
@@ -1710,7 +1862,8 @@ static void hook_IMDServiceSession_processMessageForSending(id self, SEL _cmd, i
     NSString *msgGuid = ExtractMessageGuid(message);
     NSArray *transferGUIDs = nil;
     NSArray *imagePaths = ExtractMessageImagePaths(message, &transferGUIDs);
-    BOOL hasAttachments = (imagePaths.count > 0 || transferGUIDs.count > 0);
+    BOOL rawHasObjPlaceholder = ([msgText rangeOfString:@"\uFFFC"].location != NSNotFound);
+    BOOL hasAttachments = (imagePaths.count > 0 || transferGUIDs.count > 0 || rawHasObjPlaceholder);
     MsgHookLog([NSString stringWithFormat:@"[imagent] processMessageForSending chat=%@ guid=%@ hasBlock=%d images=%lu",
                 chatIdent, msgGuid, completionBlock ? 1 : 0, (unsigned long)imagePaths.count]);
 

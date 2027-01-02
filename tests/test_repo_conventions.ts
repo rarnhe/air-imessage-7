@@ -374,7 +374,7 @@ function assertProtocolAlignment(): void {
   assert.ok(richRenderer.includes('air_richtext_html_to_markdown_alloc'), 'AirRichTextRenderer.m must use pure-native HTML-to-Markdown');
   assert.ok(richRenderer.includes('[RichText:EXC]'), 'AirRichTextRenderer.m must log exceptions with [RichText:EXC]');
   const richTypes = readText('src/richtext/AirRichTextTypes.h');
-  assert.ok(richTypes.includes('#define AIR_RICHTEXT_RENDER_VERSION 4u'), 'AIR_RICHTEXT_RENDER_VERSION must be 4u');
+  assert.ok(richTypes.includes('#define AIR_RICHTEXT_RENDER_VERSION 5u'), 'AIR_RICHTEXT_RENDER_VERSION must be 5u');
   const rootMk = readText('src/Makefile');
   const imMk = readText('src/imessage/Makefile');
   const daemonMk = readText('src/daemon/Makefile');
@@ -384,7 +384,10 @@ function assertProtocolAlignment(): void {
   assert.ok(!daemonMk.includes('UIKit') && !daemonMk.includes('Carbon'));
   assert.ok(daemon.includes('CGImageSourceCreateWithURL') && daemon.includes('CGImageDestinationCreateWithData'));
   assert.ok(daemon.includes('data:image/jpeg;base64,'));
+  assert.ok(daemon.includes('@"/var/mobile/"') && daemon.includes('未收到有效文字或图片内容。'));
   assert.ok(msgM.includes('ExtractMessageImagePaths') && msgM.includes('imagePaths') && msgM.includes('imb_should_intercept_outgoing_with_attachments'));
+  assert.ok(msgM.includes('ExpandMobilePath') && msgM.includes('FileHasImageMagicBytes') && msgM.includes('Transfer extract:'));
+  assert.ok(msgM.includes('未能读取到图片附件文件'));
   const mathDrawing = readText('src/richtext/AirMathDrawing.m');
   assert.ok(mathDrawing.includes('air_math_drawing_should_allow_layout_manager'));
   assert.ok(mathDrawing.includes('air_math_drawing_should_render_glyph'));
@@ -402,7 +405,9 @@ function assertProtocolAlignment(): void {
   assert.ok(mathDrawing.includes('AirMathDrawingClearLayoutManagerState'));
   const mdParser = readText('src/richtext/AirMarkdownParser.m');
   assert.ok(mdParser.includes('kAirRichTextCodeBlockAttributeName') && mdParser.includes('"isLightText": @(isLightText)'));
-  assert.ok(mdParser.includes('paragraphSpacingBefore = 12.0') && mdParser.includes('paragraphSpacing = 12.0'));
+  assert.ok(mdParser.includes('spacerStyle.minimumLineHeight = 10.0') && mdParser.includes('spacerStyle.maximumLineHeight = 10.0'));
+  assert.ok(mdParser.includes('cStyle.paragraphSpacingBefore = 0.0') && mdParser.includes('cStyle.paragraphSpacing = 0.0'));
+  assert.ok(mdParser.includes('\\u200B'));
   assert.ok(mdParser.includes('ceil(hFont.lineHeight + 1.0)'));
   assert.ok(mdParser.includes('bodyMinLineHeight = ceil(baseFont.lineHeight + 2.0)'));
   assert.ok(mdParser.includes('bodyLineSpacing = 3.0'));
